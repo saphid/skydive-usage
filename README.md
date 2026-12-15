@@ -1,0 +1,80 @@
+# Skydive Usage
+
+A tiny, native macOS widget (and CLI) that shows how much **Skydive / Codex** weekly usage you have left — tucked neatly into the bottom-left corner right beside your Dock, matched to your Dock's height.
+
+![Skydive Usage nestled next to the macOS Dock](assets/dock-preview.png)
+
+## Why?
+
+`Skydive.app` polls your ChatGPT usage quota internally, but only surfaces a banner once you hit a warning or run out. **Skydive Usage** keeps a compact, always-visible meter down next to your Dock so you can see your remaining percentage and reset countdown at a glance without cluttering your screen or stealing focus.
+
+## Features
+
+- **Matches your Dock** — Dynamically matches the Dock's height and continuous glass corner radius, nestled cleanly into the bottom-left gap without overlapping Dock icons (auto-squishes into a square badge if the Dock gets wide).
+- **Click to expand upward** — Reveals your plan tier, exact local reset date/time, weekly cycle elapsed %, credits balance, and model availability.
+- **Multi-monitor aware** — Right-click (or use the menu bar icon) to pin the bottom-left widget to any connected display.
+- **Zero dependencies** — Pure Swift + SwiftUI + AppKit compiled locally with Apple's built-in `swiftc`, plus a zero-dependency Python 3 CLI (`skydive-usage`).
+- **Read-only auth** — Reuses your existing local ChatGPT OAuth session (`~/.codex/auth.json`, `~/.codex-t3/auth.json`, or `$CODEX_HOME/auth.json`); never stores or transmits credentials anywhere else.
+
+## Quick Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/saphid/skydive-usage/main/install.sh | bash
+```
+
+Want it to launch automatically every time you log in?
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/saphid/skydive-usage/main/install.sh | bash -s -- --login
+```
+
+This compiles `SkydiveUsage.app` natively on your Mac (~2 seconds, no Gatekeeper quarantine warning), installs it to `/Applications/SkydiveUsage.app`, installs the CLI to `~/.local/bin/skydive-usage`, and launches the widget immediately.
+
+### Build from Source
+
+```bash
+git clone https://github.com/saphid/skydive-usage.git
+cd skydive-usage
+./build-app.sh
+open SkydiveUsage.app
+```
+
+## CLI Usage
+
+```bash
+skydive-usage          # Full human-readable summary
+skydive-usage --short  # One-liner: "95% left (resets in 6d 22h)"
+skydive-usage --json   # Normalized JSON (no PII/tokens)
+skydive-usage --raw    # Raw redacted API response
+```
+
+## How It Works
+
+Skydive shares your unified ChatGPT/Codex usage quota via the same endpoint and headers `Skydive.app` uses:
+
+```text
+GET https://chatgpt.com/backend-api/wham/usage
+Authorization: Bearer <oauth access_token>
+ChatGPT-Account-ID: <account_id>
+originator: Codex Desktop
+OAI-App-Brand: chatgpt
+x-openai-codex-pricing-chooser: 1
+```
+
+The app polls every 60 seconds (and on click/refresh) and renders `100 - rate_limit.primary_window.used_percent`, `reset_after_seconds`, `secondary_window` (if present), `credits`, and `model_usage`.
+
+## Requirements
+
+- macOS 14+ (Apple Silicon or Intel)
+- Xcode Command Line Tools (`xcode-select --install`) for building
+- Signed-in Codex / Skydive ChatGPT session (`~/.codex/auth.json` or `$CODEX_HOME/auth.json`)
+
+## Uninstall
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/saphid/skydive-usage/main/uninstall.sh | bash
+```
+
+## License
+
+MIT

@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""
+skydive-usage — Query live Skydive / ChatGPT Codex usage & remaining quota.
+
+Uses the exact same endpoint and headers as Skydive.app:
+  GET https://chatgpt.com/backend-api/wham/usage
+  Headers: Authorization, ChatGPT-Account-ID, originator, OAI-App-Brand, x-openai-codex-pricing-chooser
+
+Reads OAuth credentials (read-only) from $CODEX_HOME/auth.json,
+~/.codex-t3/auth.json, or ~/.codex/auth.json (choosing the most recently refreshed).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+
+
+def candidate_auth_paths() -> list[Path]:
+    paths: list[Path] = []
+    env_home = os.environ.get("CODEX_HOME")
+    if env_home:
+        paths.append(Path(env_home).expanduser() / "auth.json")
+    for p in ("~/.codex-t3/auth.json", "~/.codex/auth.json"):
+        path = Path(p).expanduser()
+        if path not in paths:
+            paths.append(path)
+
+    existing = [p for p in paths if p.is_file()]
+
+    def sort_key(path: Path) -> tuple[str, float]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            last_refresh = str(data.get("last_refresh") or "")
+        except Exception:
+            last_refresh = ""
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        return (last_refresh, mtime)
+
+    existing.sort(key=sort_key, reverse=True)
+    return existing
+
+
+def load_auth(path: Path) -> tuple[str, str | None]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    tokens = data.get("tokens") or {}
+    access_token = tokens.get("access_token")
+    account_id = tokens.get("account_id")
+    if not access_token:
+        raise RuntimeError(f"No ChatGPT OAuth access_token found in {path}")
+    return access_token, account_id
+
+
+def fetch_usage(timeout: float = 15.0) -> tuple[dict[str, Any], Path]:
+    paths = candidate_auth_paths()
+    if not paths:
+        raise RuntimeError(
+            "No Codex/Skydive auth.json found in $CODEX_HOME, ~/.codex-t3, or ~/.codex."
+        )
+
+    last_err: Exception | None = None
+    for path in paths:
+        try:
+            access_token, account_id = load_auth(path)
+            req = urllib.request.Request(USAGE_URL, method="GET")
+            req.add_header("Authorization", f"Bearer {access_token}")
+            if account_id:
+                req.add_header("ChatGPT-Account-ID", account_id)
+            req.add_header("originator", "Codex Desktop")
+            req.add_header("OAI-App-Brand", "chatgpt")
+            req.add_header("x-openai-codex-pricing-chooser", "1")
+            req.add_header("Accept", "application/json")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            return payload, path
+        except urllib.error.HTTPError as e:
+            last_err = RuntimeError(f"HTTP {e.code} from {USAGE_URL} using {path}")
+            if e.code not in (401, 403):
+                break
+        except Exception as e:
+            last_err = e
+
+    assert last_err is not None
+    raise last_err
+
+
+def format_duration(seconds: int | float | None) -> str:
+    if seconds is None:
+        return "unknown"
+    total = max(0, int(round(seconds)))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def window_label(limit_window_seconds: int | None, fallback: str) -> str:
+    if not limit_window_seconds:
+        return fallback
+    hours = limit_window_seconds / 3600
+    if abs(hours - 168) < 1:
+        return "Weekly limit (7d)"
+    if abs(hours - 5) < 0.2:
+        return "5-hour limit"
+    if hours >= 24 and hours % 24 == 0:
+        return f"{int(hours // 24)}-day limit"
+    return f"{hours:g}h limit"
+
+
+def format_reset_time(reset_at: int | float | None) -> str:
+    if not reset_at:
+        return "unknown"
+    dt = datetime.datetime.fromtimestamp(reset_at).astimezone()
+    return dt.strftime("%a %b %-d, %-I:%M %p %Z")
+
+
+def bar(left_pct: float, width: int = 24) -> str:
+    clamped = max(0.0, min(100.0, left_pct))
+    filled = int(round((clamped / 100.0) * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def summarize(payload: dict[str, Any], auth_path: Path) -> dict[str, Any]:
+    rl = payload.get("rate_limit") or {}
+    windows = []
+    for key, fallback in (("primary_window", "Primary"), ("secondary_window", "Secondary")):
+        w = rl.get(key)
+        if not w:
+            continue
+        used_pct = float(w.get("used_percent", 0))
+        left_pct = max(0.0, min(100.0, 100.0 - used_pct))
+        win_sec = w.get("limit_window_seconds")
+        reset_after = w.get("reset_after_seconds")
+        reset_at = w.get("reset_at")
+        elapsed_pct = None
+        if win_sec and reset_after is not None and win_sec > 0:
+            elapsed_pct = max(0.0, min(100.0, ((win_sec - reset_after) / win_sec) * 100.0))
+        windows.append(
+            {
+                "key": key,
+                "label": window_label(win_sec, fallback),
+                "used_percent": used_pct,
+                "left_percent": left_pct,
+                "limit_window_seconds": win_sec,
+                "reset_after_seconds": reset_after,
+                "reset_in": format_duration(reset_after),
+                "reset_at": reset_at,
+                "reset_at_local": format_reset_time(reset_at),
+                "elapsed_percent": round(elapsed_pct, 1) if elapsed_pct is not None else None,
+            }
+        )
+
+    credits_obj = payload.get("credits") or {}
+    ambient_default = (payload.get("ambient_usage") or {}).get("default") or {}
+    source_heading = (ambient_default.get("source") or {}).get("heading")
+    menu_rows = (ambient_default.get("menu") or {}).get("rows") or []
+
+    model_usage = payload.get("model_usage") or {}
+    reset_credits = payload.get("rate_limit_reset_credits") or {}
+    spend_control = payload.get("spend_control") or {}
+
+    return {
+        "fetched_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "auth_source": str(auth_path),
+        "plan_type": payload.get("plan_type"),
+        "source_heading": source_heading,
+        "allowed": rl.get("allowed"),
+        "limit_reached": rl.get("limit_reached"),
+        "windows": windows,
+        "credits": {
+            "has_credits": bool(credits_obj.get("has_credits")),
+            "unlimited": bool(credits_obj.get("unlimited")),
+            "balance": credits_obj.get("balance", "0"),
+            "overage_limit_reached": bool(credits_obj.get("overage_limit_reached")),
+        },
+        "model_usage": model_usage,
+        "reset_credits": reset_credits,
+        "spend_control": spend_control,
+        "ambient_rows": menu_rows,
+        "additional_rate_limits": payload.get("additional_rate_limits"),
+    }
+
+
+def print_human(summary: dict[str, Any], short: bool = False) -> None:
+    windows = summary["windows"]
+    if short:
+        if windows:
+            w = windows[0]
+            print(f"{w['left_percent']:g}% left (resets in {w['reset_in']})")
+        else:
+            print("No active rate-limit window reported")
+        return
+
+    plan = summary.get("plan_type") or "unknown"
+    heading = summary.get("source_heading") or f"Plan: {plan}"
+    status = "Available" if summary.get("allowed") and not summary.get("limit_reached") else "Limit reached"
+
+    print(f"Skydive Usage — {heading} ({plan})")
+    print(f"Status: {status}")
+    print()
+
+    if not windows:
+        print("  No active rate-limit windows returned.")
+    for w in windows:
+        print(f"  {w['label']}")
+        print(f"    [{bar(w['left_percent'])}] {w['left_percent']:g}% left ({w['used_percent']:g}% used)")
+        elapsed_str = f" · {w['elapsed_percent']:g}% of cycle elapsed" if w["elapsed_percent"] is not None else ""
+        print(f"    Resets in {w['reset_in']} ({w['reset_at_local']}){elapsed_str}")
+        print()
+
+    c = summary["credits"]
+    cred_text = "Unlimited" if c["unlimited"] else f"{c['balance']} credits"
+    print(f"  Credits: {cred_text}")
+
+    models = summary.get("model_usage") or {}
+    if models:
+        parts = []
+        for name, info in models.items():
+            avail = "available" if info.get("available") else "limited"
+            parts.append(f"{name}: {avail}")
+        print(f"  Models:  {', '.join(parts)}")
+
+    extra = summary.get("additional_rate_limits")
+    if extra:
+        print(f"  Additional limits: {json.dumps(extra)}")
+
+    print(f"\n  Updated: {summary['fetched_at']}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Show remaining Skydive usage.")
+    parser.add_argument("--json", action="store_true", help="Print normalized JSON summary (no PII/tokens)")
+    parser.add_argument("--raw", action="store_true", help="Print raw redacted API response")
+    parser.add_argument("--short", action="store_true", help="One-line summary (e.g. for prompts/scripts)")
+    args = parser.parse_args()
+
+    try:
+        payload, auth_path = fetch_usage()
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    if args.raw:
+        redacted = {
+            k: ("<redacted>" if k in ("email", "user_id", "account_id") else v)
+            for k, v in payload.items()
+        }
+        print(json.dumps(redacted, indent=2))
+        return 0
+
+    summary = summarize(payload, auth_path)
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print_human(summary, short=args.short)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
