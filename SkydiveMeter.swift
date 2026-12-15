@@ -1,0 +1,121 @@
+// Read only the accessibility labels exposed by Skydive. Never request permission,
+// activate windows, press controls, read editable text, or return arbitrary strings.
+import ApplicationServices
+import Foundation
+
+func attr(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var result: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else { return nil }
+    return result
+}
+
+let number = #"(?:[0-9]{1,3}(?:[,. \u00a0\u202f][0-9]{3})+|[0-9]{1,18})"#
+let tokenPattern = try! NSRegularExpression(
+    pattern: #"^frame (input|output) tokens[\s,:·—-]+("# + number + #")$"#,
+    options: [.caseInsensitive])
+let numericPattern = try! NSRegularExpression(pattern: "^" + number + "$")
+
+struct Reading: Encodable {
+    var voice = "unknown"
+    var logOpen = false
+    var input: UInt64?
+    var output: UInt64?
+    var stale = false
+
+    mutating func inspect(_ parts: [String], button: Bool) {
+        let clean = parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0.utf8.count < 110 }
+        if button {
+            for text in clean {
+                switch text.lowercased() {
+                case "listening": voice = "listening"
+                case "voice paused": voice = "paused"
+                case "microphone muted", "unmute microphone": voice = "muted"
+                case "starting voice": voice = "starting"
+                case "voice unavailable": voice = "unavailable"
+                default: break
+                }
+            }
+        }
+        guard logOpen else { return }
+        if clean.contains(where: { $0.localizedCaseInsensitiveContains("last reported") }) { stale = true }
+        for text in clean + [clean.joined(separator: " ")] {
+            let range = NSRange(text.startIndex..., in: text)
+            guard let match = tokenPattern.firstMatch(in: text, range: range),
+                  let side = Range(match.range(at: 1), in: text),
+                  let digits = Range(match.range(at: 2), in: text),
+                  let n = UInt64(text[digits].filter { $0.isNumber }) else { continue }
+            if text[side].lowercased() == "input" { input = n } else { output = n }
+        }
+    }
+}
+
+func inspectApp(_ pid: pid_t) -> Reading {
+    var result = Reading()
+    guard AXIsProcessTrusted() else { result.voice = "no-access"; return result }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.12)
+    let windows = attr(app, "AXWindows") as? [AXUIElement] ?? []
+    var budget = 230
+    func visit(_ element: AXUIElement, _ depth: Int, _ log: Bool) -> String? {
+        guard depth < 14, budget > 0 else { return nil }
+        budget -= 1
+        let role = attr(element, "AXRole") as? String ?? ""
+        if ["AXTextField", "AXTextArea", "AXTable", "AXOutline", "AXList", "AXWebArea"].contains(role)
+            || (role == "AXScrollArea" && !log) { return nil }
+        var sibling: String?
+        if role == "AXButton" || (log && ["AXGroup","AXStaticText","AXValueIndicator"].contains(role)) {
+            let values = ["AXDescription","AXTitle","AXValue"].compactMap { attr(element, $0) as? String }
+            result.inspect(values, button: role == "AXButton")
+            if log {
+                sibling = values.first { value in
+                    ["frame input tokens","frame output tokens"].contains(value.lowercased()) ||
+                        (value.utf8.count < 32 && numericPattern.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil)
+                }
+            }
+        }
+        if let children = attr(element, "AXChildren") as? [AXUIElement] {
+            var previous: String?
+            for child in children.prefix(60) {
+                let current = visit(child, depth + 1, log)
+                if log, let a = previous, let b = current, a.lowercased().hasPrefix("frame ") {
+                    result.inspect([a,b], button: false)
+                }
+                previous = current
+            }
+        }
+        return sibling
+    }
+    for window in windows {
+        let title = attr(window,"AXTitle") as? String ?? ""
+        let identifier = attr(window,"AXIdentifier") as? String ?? ""
+        let log = title.localizedCaseInsensitiveContains("Connection Log") || identifier.contains("SkydiveWebSocketLog")
+        if log { result.logOpen = true }
+        _ = visit(window, 0, log)
+    }
+    return result
+}
+
+if CommandLine.arguments.contains("--test") {
+    var test = Reading()
+    test.inspect(["Listening"], button: true)
+    precondition(test.voice == "listening")
+    test.inspect(["Frame input tokens", "500"], button: false)
+    precondition(test.input == nil)
+    test.logOpen = true
+    test.inspect(["Frame input tokens", "1,234,567"], button: false)
+    test.inspect(["Frame output tokens: 4\u{202f}890"], button: false)
+    test.inspect(["Frame output tokens: 5.4k"], button: false)
+    precondition(test.input == 1234567 && test.output == 4890)
+    print("Meter parsing passed")
+} else {
+    while let line = readLine(), let pid = Int32(line), pid > 0 {
+        autoreleasepool {
+            let reading = inspectApp(pid)
+            if var data = try? JSONEncoder().encode(reading) {
+                data.append(10)
+                FileHandle.standardOutput.write(data)
+            }
+        }
+    }
+}

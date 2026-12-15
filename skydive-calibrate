@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""
+skydive-calibrate — Multi-Mac empirical calibration of tokens <-> credits <-> weekly %.
+
+Merges Codex session logs AND persistent Skydive token-calibration ledgers across
+this Mac and any reachable SSH peer Macs (configured in ~/.config/skydive-usage/peers
+or via --hosts) so multi-machine quota burn never biases the correlation.
+
+Modes:
+  skydive-calibrate                         Calibrate across local + peer Macs & write calibration.json
+  skydive-calibrate --estimate IN OUT       Extrapolate credits & % from known input/output tokens
+  skydive-calibrate --watch [--duration S]  Log Connection Log tokens + wham/usage % to ledger live
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import runpy
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+LEDGER_DIR = Path.home() / ".local/state/skydive-usage"
+LEDGER_PATH = LEDGER_DIR / "token-calibration.jsonl"
+CONFIG_PATH = LEDGER_DIR / "calibration.json"
+
+RATE_CARDS = {
+    "gpt-6.3-astra": {"in": 200.0, "cached": 10.0, "out": 1000.0, "label": "GPT-6/6.3 Astra"},
+    "gpt-6.1-sol":   {"in": 50.0,  "cached": 2.5,  "out": 250.0,  "label": "GPT-6.1/6.2 Sol"},
+    "gpt-6-luna":    {"in": 2.5,   "cached": 0.25, "out": 12.5,   "label": "GPT-6 Luna"},
+    "realtime-2.1-text-vision": {"in": 45.0, "cached": 4.5, "out": 240.0, "label": "Realtime 2.1 (text/vision ~est)"},
+}
+
+DEFAULT_CREDITS_PER_PCT = {"promax": 160.0, "pro": 100.0}
+
+REMOTE_EXTRACTOR = r"""
+import json, os, glob, socket
+host = socket.gethostname().split(".")[0]
+roots = [
+    os.path.expanduser("~/.codex-t3/sessions"),
+    os.path.expanduser("~/.codex-t3/archived_sessions"),
+    os.path.expanduser("~/.codex/sessions"),
+    os.path.expanduser("~/.codex/archived_sessions"),
+]
+seen = set()
+files = []
+for r in roots:
+    if os.path.isdir(r):
+        for p in glob.glob(r + "/**/*.jsonl", recursive=True):
+            rp = os.path.realpath(p)
+            if rp not in seen:
+                seen.add(rp)
+                files.append(p)
+
+events = []
+for path in sorted(files):
+    model = "unknown"
+    tier = "default"
+    prev = None
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if "token_count" not in line and "turn_context" not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                t = ev.get("type")
+                pl = ev.get("payload") or {}
+                if t == "turn_context":
+                    if pl.get("model"):
+                        model = pl["model"]
+                    st = pl.get("service_tier") or (pl.get("collaboration_mode") or {}).get("service_tier")
+                    if st:
+                        tier = st
+                elif t == "event_msg" and pl.get("type") == "token_count":
+                    info = pl.get("info")
+                    rls = pl.get("rate_limits") or {}
+                    prim = rls.get("primary") or {}
+                    if not info:
+                        continue
+                    tot = info.get("total_token_usage") or {}
+                    if prev is None:
+                        d_in = tot.get("input_tokens", 0)
+                        d_ca = tot.get("cached_input_tokens", 0)
+                        d_out = tot.get("output_tokens", 0)
+                    else:
+                        if tot == prev:
+                            continue
+                        d_in = max(0, tot.get("input_tokens", 0) - prev.get("input_tokens", 0))
+                        d_ca = max(0, tot.get("cached_input_tokens", 0) - prev.get("cached_input_tokens", 0))
+                        d_out = max(0, tot.get("output_tokens", 0) - prev.get("output_tokens", 0))
+                    prev = tot
+                    d_unc = max(0, d_in - d_ca)
+                    ts = ev.get("timestamp", "")
+                    if ts >= "2026-12-08":
+                        events.append([
+                            ts, host, model, tier, d_unc, d_ca, d_out,
+                            prim.get("used_percent"), prim.get("resets_at"),
+                            prim.get("window_minutes"), rls.get("plan_type")
+                        ])
+    except OSError:
+        pass
+
+ledger = []
+lp = os.path.expanduser("~/.local/state/skydive-usage/token-calibration.jsonl")
+if os.path.isfile(lp):
+    try:
+        with open(lp, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                    row.setdefault("host", host)
+                    ledger.append(row)
+                except Exception:
+                    pass
+    except OSError:
+        pass
+
+print(json.dumps({"host": host, "files": len(files), "events": events, "ledger": ledger}))
+"""
+
+
+def credits_for_tokens(uncached_in: float, cached_in: float, out: float, model: str, multiplier: float = 1.0) -> float:
+    m = model.lower()
+    if "astra" in m:
+        r = RATE_CARDS["gpt-6.3-astra"]
+    elif "sol" in m:
+        r = RATE_CARDS["gpt-6.1-sol"]
+    elif "luna" in m:
+        r = RATE_CARDS["gpt-6-luna"]
+    elif "terra" in m:
+        return multiplier * (uncached_in * 15.0 + cached_in * 1.5 + out * 75.0) / 1e6
+    elif m in RATE_CARDS:
+        r = RATE_CARDS[m]
+    else:
+        return 0.0
+    return multiplier * (uncached_in * r["in"] + cached_in * r["cached"] + out * r["out"]) / 1e6
+
+
+def extrapolate_from_total_in_out(
+    total_in: float,
+    out: float,
+    cache_ratio: float,
+    credits_per_pct: float,
+    tier: str = "gpt-6.3-astra",
+) -> dict[str, float]:
+    cached = total_in * max(0.0, min(1.0, cache_ratio))
+    uncached = max(0.0, total_in - cached)
+    creds = credits_for_tokens(uncached, cached, out, model=tier)
+    pct = creds / credits_per_pct if credits_per_pct > 0 else 0.0
+    return {"credits": creds, "pct": pct, "basis_points": pct * 100.0}
+
+
+def default_peer_hosts() -> list[str]:
+    me = socket.gethostname().split(".")[0].lower()
+    raw = os.environ.get("SKYDIVE_USAGE_PEERS", "")
+    peers_file = Path.home() / ".config/skydive-usage/peers"
+    if not raw and peers_file.is_file():
+        raw = peers_file.read_text(encoding="utf-8")
+    peers = []
+    for token in raw.replace(",", " ").split():
+        h = token.strip()
+        if h and h.lower() != me and h not in peers:
+            peers.append(h)
+    return peers
+
+
+def collect_fleet_data(peer_hosts: list[str], local_only: bool) -> dict[str, Any]:
+    local_data = json.loads(subprocess.check_output([sys.executable, "-"], input=REMOTE_EXTRACTOR, text=True))
+    hosts_ok = [local_data["host"]]
+    hosts_failed: list[str] = []
+    all_events = list(local_data["events"])
+    all_ledger = list(local_data["ledger"])
+    files_by_host = {local_data["host"]: local_data["files"]}
+
+    if not local_only:
+        for peer in peer_hosts:
+            try:
+                raw = subprocess.check_output(
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", peer, "python3 -"],
+                    input=REMOTE_EXTRACTOR,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=15,
+                )
+                rem = json.loads(raw)
+                hosts_ok.append(rem["host"])
+                files_by_host[rem["host"]] = rem["files"]
+                all_events.extend(rem["events"])
+                all_ledger.extend(rem["ledger"])
+            except Exception:
+                hosts_failed.append(peer)
+
+    return {
+        "hosts_ok": hosts_ok,
+        "hosts_failed": hosts_failed,
+        "files_by_host": files_by_host,
+        "events": all_events,
+        "ledger": all_ledger,
+    }
+
+
+def calibrate_fleet(fleet: dict[str, Any]) -> dict[str, Any]:
+    events = sorted(fleet["events"], key=lambda x: x[0])
+    # Bucket reset_at to nearest minute to merge +/-2s server jitter on the same window
+    by_window: dict[tuple[str, int], list[Any]] = {}
+    for e in events:
+        pct = e[7]
+        reset_at = e[8]
+        plan = (e[10] or "unknown").lower()
+        if pct is None or reset_at is None:
+            continue
+        bucket = int(round(float(reset_at) / 60.0)) * 60
+        by_window.setdefault((plan, bucket), []).append(e)
+
+    windows_summary = []
+    by_plan_steps: dict[str, list[float]] = {}
+    by_plan_totals: dict[str, list[float]] = {}  # [total_cred, total_pp]
+
+    for (plan, bucket), evs in sorted(by_window.items()):
+        hosts_in = sorted(set(e[1] for e in evs))
+        last_p = None
+        step_c = 0.0
+        clean_1pp: list[float] = []
+        tot_c = 0.0
+        tot_dp = 0.0
+        for e in evs:
+            ts, host, model, tier, unc, ca, out, pct, _, win_min, _ = e
+            mult = 2.0 if tier in ("fast", "priority") else 1.0
+            c = credits_for_tokens(unc, ca, out, model, mult)
+            if last_p is None:
+                last_p = pct
+                continue
+            step_c += c
+            if pct > last_p:
+                dp = pct - last_p
+                if dp <= 3 and (step_c / dp) >= 35:
+                    tot_c += step_c
+                    tot_dp += dp
+                    if dp == 1:
+                        clean_1pp.append(step_c)
+                last_p = pct
+                step_c = 0.0
+        if tot_dp >= 2:
+            med = statistics.median(clean_1pp) if clean_1pp else (tot_c / tot_dp)
+            mean = tot_c / tot_dp
+            windows_summary.append({
+                "plan": plan,
+                "reset_bucket": bucket,
+                "hosts": hosts_in,
+                "steps_1pp": len(clean_1pp),
+                "total_pp": round(tot_dp, 1),
+                "median_cr_per_pct": round(med, 2),
+                "mean_cr_per_pct": round(mean, 2),
+            })
+            by_plan_steps.setdefault(plan, []).extend(clean_1pp)
+            by_plan_totals.setdefault(plan, [0.0, 0.0])
+            by_plan_totals[plan][0] += tot_c
+            by_plan_totals[plan][1] += tot_dp
+
+    plan_rates = {}
+    for plan, totals in by_plan_totals.items():
+        steps = by_plan_steps.get(plan) or []
+        mean = totals[0] / totals[1] if totals[1] > 0 else DEFAULT_CREDITS_PER_PCT.get(plan, 100.0)
+        med = statistics.median(steps) if steps else mean
+        plan_rates[plan] = {
+            "total_pp": round(totals[1], 1),
+            "steps_1pp": len(steps),
+            "median_cr_per_pct": round(med, 2),
+            "mean_cr_per_pct": round(mean, 2),
+            "implied_weekly_credits_median": round(med * 100.0, 0),
+        }
+
+    return {
+        "hosts_ok": fleet["hosts_ok"],
+        "hosts_failed": fleet["hosts_failed"],
+        "files_by_host": fleet["files_by_host"],
+        "plan_rates": plan_rates,
+        "windows": windows_summary,
+    }
+
+
+def analyze_skydive_ledger(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    rows_sorted = sorted(rows, key=lambda r: str(r.get("ts") or ""))
+    # Track per-host token deltas across fleet-wide percentage crossings!
+    by_host_prev: dict[str, tuple[int, int]] = {}
+    crossings = []
+    anchor_pct = None
+    anchor_reset = None
+    anchor_ts = None
+    accum_in = 0
+    accum_out = 0
+    hosts_contributing: set[str] = set()
+
+    for r in rows_sorted:
+        host = str(r.get("host") or "local")
+        tin = r.get("tokens_in")
+        tout = r.get("tokens_out")
+        pct = r.get("used_percent")
+        reset_at = r.get("reset_at")
+        if isinstance(tin, int) and isinstance(tout, int):
+            prev = by_host_prev.get(host)
+            if prev is not None and tin >= prev[0] and tout >= prev[1]:
+                din = tin - prev[0]
+                dout = tout - prev[1]
+                if din > 0 or dout > 0:
+                    accum_in += din
+                    accum_out += dout
+                    hosts_contributing.add(host)
+            by_host_prev[host] = (tin, tout)
+
+        if pct is None or reset_at is None:
+            continue
+        rb = int(round(float(reset_at) / 60.0)) * 60
+        if anchor_pct is None or anchor_reset != rb or pct < anchor_pct:
+            anchor_pct = pct
+            anchor_reset = rb
+            anchor_ts = r.get("ts")
+            accum_in = 0
+            accum_out = 0
+            hosts_contributing = set()
+            continue
+        dp = pct - anchor_pct
+        if dp >= 1:
+            if accum_in > 0 or accum_out > 0:
+                crossings.append({
+                    "from_pct": anchor_pct,
+                    "to_pct": pct,
+                    "delta_pp": dp,
+                    "delta_in": accum_in,
+                    "delta_out": accum_out,
+                    "in_per_pct": round(accum_in / dp, 1),
+                    "out_per_pct": round(accum_out / dp, 1),
+                    "hosts": sorted(hosts_contributing),
+                    "start": anchor_ts,
+                    "end": r.get("ts"),
+                })
+            anchor_pct = pct
+            anchor_ts = r.get("ts")
+            accum_in = 0
+            accum_out = 0
+            hosts_contributing = set()
+
+    emp_in = statistics.median([c["in_per_pct"] for c in crossings]) if crossings else None
+    emp_out = statistics.median([c["out_per_pct"] for c in crossings]) if crossings else None
+    return {
+        "rows": len(rows_sorted),
+        "hosts": sorted(set(str(r.get("host") or "local") for r in rows_sorted)),
+        "crossings": crossings,
+        "median_in_per_pct": round(emp_in, 1) if emp_in is not None else None,
+        "median_out_per_pct": round(emp_out, 1) if emp_out is not None else None,
+    }
+
+
+def write_calibration_config(cal: dict[str, Any], cache_pct: float = 90.0) -> None:
+    LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+    rates = cal.get("plan_rates") or {}
+    promax_rate = (rates.get("promax") or {}).get("median_cr_per_pct") or DEFAULT_CREDITS_PER_PCT["promax"]
+    pro_rate = (rates.get("pro") or {}).get("median_cr_per_pct") or DEFAULT_CREDITS_PER_PCT["pro"]
+    cfg = {
+        "updated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "hosts": cal.get("hosts_ok", []),
+        "credits_per_pct_promax": promax_rate,
+        "credits_per_pct_pro": pro_rate,
+        "cache_hit_ratio": max(0.0, min(1.0, cache_pct / 100.0)),
+    }
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+
+def read_skydive_tokens() -> dict[str, Any]:
+    meter = HERE / "SkydiveMeter.swift"
+    if not meter.is_file():
+        return {}
+    try:
+        pids = subprocess.check_output(["/usr/bin/pgrep", "-x", "Skydive"], stderr=subprocess.DEVNULL, text=True).splitlines()
+        if not pids:
+            return {}
+        out = subprocess.check_output(
+            ["/usr/bin/swift", str(meter)],
+            input=pids[0] + "\n",
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        return json.loads(out.strip().splitlines()[-1])
+    except Exception:
+        return {}
+
+
+def fetch_account_usage() -> dict[str, Any] | None:
+    try:
+        usage_script = HERE / "skydive-usage"
+        if not usage_script.is_file():
+            usage_script = Path.home() / ".local/bin/skydive-usage"
+        fn = runpy.run_path(str(usage_script))["fetch_usage"]
+        payload, _ = fn(timeout=8)
+        w = (payload.get("rate_limit") or {}).get("primary_window") or {}
+        c = payload.get("credits") or {}
+        return {
+            "used_percent": w.get("used_percent"),
+            "reset_at": w.get("reset_at"),
+            "credits_balance": c.get("balance"),
+            "plan_type": payload.get("plan_type"),
+        }
+    except Exception:
+        return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Multi-Mac Skydive/Codex token <-> credit <-> weekly %% calibrator.")
+    parser.add_argument("--estimate", nargs=2, type=float, metavar=("INPUT_TOKENS", "OUTPUT_TOKENS"),
+                        help="Estimate credits & Pro Max %% for given input and output token totals")
+    parser.add_argument("--watch", action="store_true",
+                        help="Log live Connection Log tokens + wham/usage %% to persistent ledger")
+    parser.add_argument("--duration", type=int, metavar="SEC", help="Optional duration for --watch")
+    parser.add_argument("--interval", type=float, default=2.0, help="Local sampling interval in seconds (default 2)")
+    parser.add_argument("--poll", type=float, default=15.0, help="wham/usage polling interval in seconds (default 15)")
+    parser.add_argument("--cache-pct", type=float, default=90.0, help="Assumed input cache hit %% (default 90)")
+    parser.add_argument("--tier", choices=list(RATE_CARDS.keys()), default="gpt-6.3-astra",
+                        help="Rate-card prior for live extrapolation (default gpt-6.3-astra)")
+    parser.add_argument("--hosts", nargs="*", default=None,
+                        help="Peer SSH hosts to merge (default: ~/.config/skydive-usage/peers)")
+    parser.add_argument("--local-only", action="store_true", help="Do not query peer Macs over SSH")
+    parser.add_argument("--json", action="store_true", help="Output JSON")
+    args = parser.parse_args()
+
+    peers = default_peer_hosts() if args.hosts is None else args.hosts
+    fleet = collect_fleet_data(peers, local_only=args.local_only)
+    cal = calibrate_fleet(fleet)
+    ledger_cal = analyze_skydive_ledger(fleet["ledger"])
+    write_calibration_config(cal, cache_pct=args.cache_pct)
+
+    promax_cr = (cal["plan_rates"].get("promax") or {}).get("median_cr_per_pct") or DEFAULT_CREDITS_PER_PCT["promax"]
+
+    if args.watch:
+        LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+        host = socket.gethostname().split(".")[0]
+        cache_ratio = max(0.0, min(1.0, args.cache_pct / 100.0))
+        start_mono = time.monotonic()
+        last_api = -999.0
+        acct = None
+        anchor_tok = None
+        anchor_pct = None
+        print(f"Logging to {LEDGER_PATH} (host={host}, calibrated {promax_cr:.1f} cr = 1%% Pro Max)")
+        try:
+            while True:
+                now_m = time.monotonic()
+                if args.duration and (now_m - start_mono) >= args.duration:
+                    break
+                if (now_m - last_api) >= args.poll:
+                    fresh = fetch_account_usage()
+                    if fresh:
+                        acct = fresh
+                    last_api = now_m
+                meter = read_skydive_tokens()
+                tin = meter.get("input")
+                tout = meter.get("output")
+                voice = meter.get("voice") or "unknown"
+                pct = acct.get("used_percent") if acct else None
+                ts_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+                rec = {
+                    "ts": ts_iso,
+                    "host": host,
+                    "plan": acct.get("plan_type") if acct else None,
+                    "voice": voice,
+                    "log_open": bool(meter.get("logOpen")),
+                    "tokens_in": tin,
+                    "tokens_out": tout,
+                    "used_percent": pct,
+                    "reset_at": acct.get("reset_at") if acct else None,
+                    "credits_balance": acct.get("credits_balance") if acct else None,
+                }
+                with open(LEDGER_PATH, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+                if isinstance(tin, int) and isinstance(tout, int):
+                    if anchor_tok is None or (pct is not None and anchor_pct is not None and pct != anchor_pct):
+                        anchor_tok = (tin, tout)
+                        anchor_pct = pct
+                    ext = extrapolate_from_total_in_out(max(0, tin - anchor_tok[0]), max(0, tout - anchor_tok[1]), cache_ratio, promax_cr, args.tier)
+                    print(f"{ts_iso[11:19]} | {voice:9s} | api={pct}% | in={tin:,} out={tout:,} | +{ext['credits']:.2f} cr (+{ext['pct']:.3f}%)", flush=True)
+                else:
+                    print(f"{ts_iso[11:19]} | {voice:9s} | api={pct}% | tokens=— (open Skydive Connection Log)", flush=True)
+                sleep_for = max(0.5, args.interval - (time.monotonic() - now_m))
+                if args.duration:
+                    rem = args.duration - (time.monotonic() - start_mono)
+                    if rem <= 0:
+                        break
+                    sleep_for = min(sleep_for, rem)
+                time.sleep(sleep_for)
+        except KeyboardInterrupt:
+            pass
+        return 0
+
+    if args.estimate:
+        total_in, out = args.estimate
+        cache_ratio = max(0.0, min(1.0, args.cache_pct / 100.0))
+        print(f"Extrapolation for {int(total_in):,} in + {int(out):,} out ({args.cache_pct:.0f}% cached, Pro Max = {promax_cr:.1f} cr/1%, hosts={','.join(cal['hosts_ok'])})")
+        for key in ("gpt-6.3-astra", "gpt-6.1-sol", "realtime-2.1-text-vision", "gpt-6-luna"):
+            r = extrapolate_from_total_in_out(total_in, out, cache_ratio, promax_cr, key)
+            print(f"  {RATE_CARDS[key]['label']:32s} | {r['credits']:>8.3f} cr | {r['pct']:>7.4f}% of Pro Max week")
+        return 0
+
+    if args.json:
+        print(json.dumps({"calibration": cal, "skydive_ledger": ledger_cal}, indent=2))
+        return 0
+
+    print("=== Fleet-Wide Empirical Calibration ===")
+    print(f"  Hosts merged: {', '.join(cal['hosts_ok'])}" + (f" (unreachable: {', '.join(cal['hosts_failed'])})" if cal['hosts_failed'] else ""))
+    print(f"  Session logs: {cal['files_by_host']}")
+    for plan, info in sorted(cal["plan_rates"].items()):
+        print(f"  Plan '{plan}': median {info['median_cr_per_pct']:.2f} cr/1% · mean {info['mean_cr_per_pct']:.2f} cr/1% "
+              f"({info['total_pp']:.0f} pp, {info['steps_1pp']} clean 1pp steps -> ~{info['implied_weekly_credits_median']:,.0f} cr/week)")
+    print(f"  Saved live calibration config -> {CONFIG_PATH}")
+
+    print("\n=== Fleet Skydive Correlation Ledger ===")
+    print(f"  Observations: {ledger_cal['rows']} (hosts: {', '.join(ledger_cal['hosts']) or 'none'}) · Paired % crossings: {len(ledger_cal['crossings'])}")
+    if ledger_cal["crossings"]:
+        print(f"  Empirical Skydive median per 1%: {ledger_cal['median_in_per_pct']:,.0f} in + {ledger_cal['median_out_per_pct']:,.0f} out")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

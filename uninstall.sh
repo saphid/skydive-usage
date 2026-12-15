@@ -9,6 +9,6 @@ launchctl bootout "gui/$(id -u)/dev.saphid.SkydiveUsage" 2>/dev/null || true
 rm -f "$LAUNCH_AGENT"
 pkill -x SkydiveUsage 2>/dev/null || true
 rm -rf "$APP_DEST"
-rm -f "$CLI_DEST"
+rm -f "$CLI_DEST" "${HOME}/.local/bin/skydive-calibrate" "${HOME}/.local/bin/SkydiveMeter.swift"
 
 echo "Uninstalled Skydive Usage."

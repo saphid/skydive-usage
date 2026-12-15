@@ -13,7 +13,8 @@ A tiny, native macOS widget (and CLI) that shows how much **Skydive / Codex** we
 - **Matches your Dock** — Dynamically matches the Dock's height and continuous glass corner radius, nestled cleanly into the bottom-left gap without overlapping Dock icons (auto-squishes into a square badge if the Dock gets wide).
 - **Click & drag anywhere** — Drag the widget anywhere across your displays (position is remembered across restarts), or right-click → **Snap to Bottom-Left** to tuck it back beside the Dock.
 - **Auto-hides in full screen** — Automatically disappears over native macOS Full-Screen Spaces and full-screen videos/apps, and reappears when you exit full screen (toggleable via **Hide in Full Screen** in the right-click or menu bar menu).
-- **Click to expand upward** — Reveals your plan tier, exact local reset date/time, weekly cycle elapsed %, credits balance, and model availability.
+- **Click to expand upward** — Reveals your plan tier, exact local reset date/time, weekly cycle elapsed %, credits balance, model availability, and (when Skydive's Connection Log is open) live per-frame token totals + extrapolated fractional `%`.
+- **Background token↔% calibration ledger** — Silently logs sanitized `(tokens_in, tokens_out, used_percent)` observations to `~/.local/state/skydive-usage/token-calibration.jsonl`; run `skydive-calibrate` to correlate across one or multiple Macs (`~/.config/skydive-usage/peers`).
 - **Multi-monitor aware** — Right-click (or use the menu bar icon) to pin the bottom-left widget to any connected display.
 - **Zero dependencies** — Pure Swift + SwiftUI + AppKit compiled locally with Apple's built-in `swiftc`, plus a zero-dependency Python 3 CLI (`skydive-usage`).
 - **Read-only auth** — Reuses your existing local ChatGPT OAuth session (`~/.codex/auth.json`, `~/.codex-t3/auth.json`, or `$CODEX_HOME/auth.json`); never stores or transmits credentials anywhere else.

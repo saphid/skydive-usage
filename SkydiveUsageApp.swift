@@ -258,6 +258,207 @@ enum SkydiveUsageClient {
     }
 }
 
+// MARK: - Live Skydive Connection Log Reader & Calibration Ledger
+
+struct SkydiveLiveReading: Sendable, Equatable {
+    var skydiveRunning: Bool = false
+    var voice: String = "idle"
+    var logOpen: Bool = false
+    var inputTokens: UInt64?
+    var outputTokens: UInt64?
+    var stale: Bool = false
+}
+
+enum SkydiveAXReader {
+    private static let numberPattern = #"(?:[0-9]{1,3}(?:[,. \u00a0\u202f][0-9]{3})+|[0-9]{1,18})"#
+    private static let tokenRegex = try! NSRegularExpression(
+        pattern: #"^frame (input|output) tokens[\s,:·—-]+("# + numberPattern + #")$"#,
+        options: [.caseInsensitive]
+    )
+    private static let numericRegex = try! NSRegularExpression(pattern: "^" + numberPattern + "$")
+
+    private static func attr(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else { return nil }
+        return result
+    }
+
+    static func readLive() -> SkydiveLiveReading {
+        var reading = SkydiveLiveReading()
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.sky.dive").first
+            ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.sky.dive.dev").first else {
+            return reading
+        }
+        reading.skydiveRunning = true
+        guard AXIsProcessTrusted() else {
+            reading.voice = "no-access"
+            return reading
+        }
+
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.12)
+        let windows = attr(axApp, "AXWindows") as? [AXUIElement] ?? []
+        var budget = 230
+
+        func inspect(_ parts: [String], button: Bool, logOpen: Bool) {
+            let clean = parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0.utf8.count < 110 }
+            if button {
+                for text in clean {
+                    switch text.lowercased() {
+                    case "listening": reading.voice = "listening"
+                    case "voice paused": reading.voice = "paused"
+                    case "microphone muted", "unmute microphone": reading.voice = "muted"
+                    case "starting voice": reading.voice = "starting"
+                    case "voice unavailable": reading.voice = "unavailable"
+                    default: break
+                    }
+                }
+            }
+            guard logOpen else { return }
+            if clean.contains(where: { $0.localizedCaseInsensitiveContains("last reported") }) {
+                reading.stale = true
+            }
+            for text in clean + [clean.joined(separator: " ")] {
+                let range = NSRange(text.startIndex..., in: text)
+                guard let match = tokenRegex.firstMatch(in: text, range: range),
+                      let side = Range(match.range(at: 1), in: text),
+                      let digits = Range(match.range(at: 2), in: text),
+                      let n = UInt64(text[digits].filter { $0.isNumber }) else { continue }
+                if text[side].lowercased() == "input" {
+                    reading.inputTokens = n
+                } else {
+                    reading.outputTokens = n
+                }
+            }
+        }
+
+        func visit(_ element: AXUIElement, _ depth: Int, _ log: Bool) -> String? {
+            guard depth < 14, budget > 0 else { return nil }
+            budget -= 1
+            let role = attr(element, "AXRole") as? String ?? ""
+            if ["AXTextField", "AXTextArea", "AXTable", "AXOutline", "AXList", "AXWebArea"].contains(role)
+                || (role == "AXScrollArea" && !log) {
+                return nil
+            }
+            var sibling: String?
+            if role == "AXButton" || (log && ["AXGroup", "AXStaticText", "AXValueIndicator"].contains(role)) {
+                let values = ["AXDescription", "AXTitle", "AXValue"].compactMap { attr(element, $0) as? String }
+                inspect(values, button: role == "AXButton", logOpen: log)
+                if log {
+                    sibling = values.first { value in
+                        ["frame input tokens", "frame output tokens"].contains(value.lowercased())
+                            || (value.utf8.count < 32 && numericRegex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil)
+                    }
+                }
+            }
+            if let children = attr(element, "AXChildren") as? [AXUIElement] {
+                var previous: String?
+                for child in children.prefix(60) {
+                    let current = visit(child, depth + 1, log)
+                    if log, let a = previous, let b = current, a.lowercased().hasPrefix("frame ") {
+                        inspect([a, b], button: false, logOpen: true)
+                    }
+                    previous = current
+                }
+            }
+            return sibling
+        }
+
+        for window in windows {
+            let title = attr(window, "AXTitle") as? String ?? ""
+            let identifier = attr(window, "AXIdentifier") as? String ?? ""
+            let log = title.localizedCaseInsensitiveContains("Connection Log") || identifier.contains("SkydiveWebSocketLog")
+            if log { reading.logOpen = true }
+            _ = visit(window, 0, log)
+        }
+        return reading
+    }
+}
+
+private struct CalibrationRecord: Encodable {
+    let ts: String
+    let host: String
+    let plan: String?
+    let voice: String
+    let log_open: Bool
+    let tokens_in: UInt64?
+    let tokens_out: UInt64?
+    let used_percent: Double?
+    let reset_at: Double?
+    let credits_balance: String?
+}
+
+private struct LocalCalibrationConfig: Decodable {
+    let credits_per_pct_promax: Double?
+    let credits_per_pct_pro: Double?
+    let cache_hit_ratio: Double?
+}
+
+enum CalibrationLedger {
+    static var stateDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/state/skydive-usage", isDirectory: true)
+    }
+
+    static var ledgerURL: URL {
+        stateDir.appendingPathComponent("token-calibration.jsonl")
+    }
+
+    static var configURL: URL {
+        stateDir.appendingPathComponent("calibration.json")
+    }
+
+    static func loadCreditsPerPercent(planType: String?) -> (creditsPerPct: Double, cacheRatio: Double) {
+        let isProMax = (planType ?? "").lowercased() == "promax"
+        var crPerPct = isProMax ? 160.0 : 100.0
+        var cacheRatio = 0.90
+        if let data = try? Data(contentsOf: configURL),
+           let cfg = try? JSONDecoder().decode(LocalCalibrationConfig.self, from: data) {
+            if isProMax, let v = cfg.credits_per_pct_promax, v > 10 { crPerPct = v }
+            if !isProMax, let v = cfg.credits_per_pct_pro, v > 10 { crPerPct = v }
+            if let c = cfg.cache_hit_ratio, c >= 0, c <= 1 { cacheRatio = c }
+        }
+        return (crPerPct, cacheRatio)
+    }
+
+    static func append(
+        plan: String?,
+        reading: SkydiveLiveReading,
+        usedPercent: Double?,
+        resetAt: Double?,
+        creditsBalance: String?
+    ) {
+        let dir = stateDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let host = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        let rec = CalibrationRecord(
+            ts: fmt.string(from: Date()),
+            host: host,
+            plan: plan,
+            voice: reading.voice,
+            log_open: reading.logOpen,
+            tokens_in: reading.inputTokens,
+            tokens_out: reading.outputTokens,
+            used_percent: usedPercent,
+            reset_at: resetAt,
+            credits_balance: creditsBalance
+        )
+        guard var data = try? JSONEncoder().encode(rec) else { return }
+        data.append(10)
+        if FileManager.default.fileExists(atPath: ledgerURL.path),
+           let fh = try? FileHandle(forWritingTo: ledgerURL) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+        } else {
+            try? data.write(to: ledgerURL, options: .atomic)
+        }
+    }
+}
+
 // MARK: - ViewModel
 
 @MainActor
@@ -271,6 +472,7 @@ final class UsageStore: ObservableObject {
     @Published var isHovering = false
     @Published var dockHeight: CGFloat = 61
     @Published var ultraCompact = false
+    @Published var liveReading = SkydiveLiveReading()
     @Published var hideInFullScreen: Bool = {
         if UserDefaults.standard.object(forKey: "skydiveUsage.hideInFullScreen") == nil {
             return true
@@ -283,15 +485,102 @@ final class UsageStore: ObservableObject {
     }
 
     private var timer: Timer?
+    private var axTimer: Timer?
+    private var stepAnchorUsedPct: Double?
+    private var stepAnchorTokens: (UInt64, UInt64)?
+    private var lastLoggedKey: String?
 
     init() {
         Task { await refresh() }
-        // Poll every 60 seconds so the on-screen HUD stays fresh during active Skydive sessions
+        pollLiveReading()
+        // Poll account usage every 60 seconds
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 await self?.refresh()
             }
         }
+        // Poll local Skydive Connection Log / voice state every 3 seconds (read-only, lightweight)
+        axTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollLiveReading()
+            }
+        }
+    }
+
+    private func pollLiveReading() {
+        Task.detached(priority: .utility) {
+            let reading = SkydiveAXReader.readLive()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.liveReading = reading
+                self.syncTokenAnchorAndLedger()
+            }
+        }
+    }
+
+    private func syncTokenAnchorAndLedger() {
+        let usedPct = usage?.rateLimit?.primaryWindow?.usedPercent
+        let resetAt = usage?.rateLimit?.primaryWindow?.resetAt
+        let creditsBal = usage?.credits?.balance
+
+        if let tin = liveReading.inputTokens, let tout = liveReading.outputTokens {
+            if stepAnchorTokens == nil
+                || (usedPct != nil && stepAnchorUsedPct != nil && usedPct != stepAnchorUsedPct)
+                || (stepAnchorTokens != nil && (tin < stepAnchorTokens!.0 || tout < stepAnchorTokens!.1)) {
+                stepAnchorTokens = (tin, tout)
+                stepAnchorUsedPct = usedPct
+            }
+        }
+
+        // Append to persistent ledger whenever live tokens, used_percent, or listening state changes
+        let key = "\(liveReading.voice)|\(liveReading.inputTokens ?? 0)|\(liveReading.outputTokens ?? 0)|\(usedPct ?? -1)|\(creditsBal ?? "")"
+        let hasSignal = liveReading.inputTokens != nil || liveReading.outputTokens != nil || usedPct != nil
+        if hasSignal && key != lastLoggedKey {
+            lastLoggedKey = key
+            let plan = usage?.planType
+            let readingCopy = liveReading
+            Task.detached(priority: .utility) {
+                CalibrationLedger.append(
+                    plan: plan,
+                    reading: readingCopy,
+                    usedPercent: usedPct,
+                    resetAt: resetAt,
+                    creditsBalance: creditsBal
+                )
+            }
+        }
+    }
+
+    private func estimateCredits(inputTokens: UInt64, outputTokens: UInt64) -> Double {
+        let (_, cacheRatio) = CalibrationLedger.loadCreditsPerPercent(planType: usage?.planType)
+        // Published Astra tier rate card (200 in / 10 cached / 1000 out per 1M tokens)
+        let effInRate = (1.0 - cacheRatio) * 200.0 + cacheRatio * 10.0
+        return (Double(inputTokens) * effInRate + Double(outputTokens) * 1000.0) / 1_000_000.0
+    }
+
+    var sessionEstimatedCredits: Double? {
+        guard let tin = liveReading.inputTokens, let tout = liveReading.outputTokens else { return nil }
+        return estimateCredits(inputTokens: tin, outputTokens: tout)
+    }
+
+    var sessionEstimatedPct: Double? {
+        guard let cr = sessionEstimatedCredits else { return nil }
+        let (crPerPct, _) = CalibrationLedger.loadCreditsPerPercent(planType: usage?.planType)
+        return cr / crPerPct
+    }
+
+    var intraStepEstimatedDeltaPct: Double {
+        guard let tin = liveReading.inputTokens,
+              let tout = liveReading.outputTokens,
+              let anchor = stepAnchorTokens,
+              tin >= anchor.0, tout >= anchor.1 else { return 0 }
+        let din = tin - anchor.0
+        let dout = tout - anchor.1
+        guard din > 0 || dout > 0 else { return 0 }
+        let cr = estimateCredits(inputTokens: din, outputTokens: dout)
+        let (crPerPct, _) = CalibrationLedger.loadCreditsPerPercent(planType: usage?.planType)
+        // Clamp below 0.95pp so extrapolation never jumps past the next integer API step
+        return min(0.95, cr / crPerPct)
     }
 
     var windows: [RateWindow] {
@@ -303,15 +592,31 @@ final class UsageStore: ObservableObject {
 
     var primaryWindow: RateWindow? { windows.first }
 
-    var primaryLeftPercent: Double? { primaryWindow?.leftPercent }
+    var primaryLeftPercent: Double? {
+        guard let base = primaryWindow?.leftPercent else { return nil }
+        return max(0, base - intraStepEstimatedDeltaPct)
+    }
 
     var primaryLeftInt: Int? {
         guard let pct = primaryLeftPercent else { return nil }
         return Int(pct.rounded())
     }
 
+    var compactPercentText: String? {
+        guard let pct = primaryLeftPercent else { return nil }
+        if intraStepEstimatedDeltaPct >= 0.05 {
+            return String(format: "%.1f", pct)
+        }
+        return "\(Int(pct.rounded()))%"
+    }
+
     var menuBarLabel: String {
-        if let pct = primaryLeftInt { return "\(pct)%" }
+        if let pct = primaryLeftPercent {
+            if intraStepEstimatedDeltaPct >= 0.05 {
+                return String(format: "%.1f%%", pct)
+            }
+            return "\(Int(pct.rounded()))%"
+        }
         if isLoading { return "…" }
         return "—"
     }
@@ -348,6 +653,7 @@ final class UsageStore: ObservableObject {
             self.authSource = source
             self.lastUpdated = Date()
             self.errorMessage = nil
+            self.syncTokenAnchorAndLedger()
         } catch {
             self.errorMessage = error.localizedDescription
         }
@@ -964,9 +1270,9 @@ struct CompactHUDView: View {
                     .rotationEffect(.degrees(-90))
                     .animation(.easeOut(duration: 0.35), value: pct)
 
-                if let val = pctInt {
-                    Text("\(val)%")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                if let label = store.compactPercentText {
+                    Text(label)
+                        .font(.system(size: label.contains(".") ? 9.5 : 11, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.primary)
                 } else {
@@ -1154,6 +1460,49 @@ struct ExpandedHUDView: View {
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
             }
 
+            if store.liveReading.skydiveRunning {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Label("Live Skydive", systemImage: "waveform")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(store.liveReading.voice.capitalized)
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                (store.liveReading.voice == "listening" ? Color.green : Color.secondary).opacity(0.18),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(store.liveReading.voice == "listening" ? Color.green : Color.secondary)
+                    }
+
+                    if let tin = store.liveReading.inputTokens, let tout = store.liveReading.outputTokens {
+                        HStack {
+                            Text("\(Self.fmtTokens(tin)) in · \(Self.fmtTokens(tout)) out")
+                                .font(.system(size: 11, weight: .medium))
+                                .monospacedDigit()
+                            Spacer()
+                            if let cr = store.sessionEstimatedCredits, let pct = store.sessionEstimatedPct {
+                                Text(String(format: "~%.1f cr (~%.2f%%)", cr, pct))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                        }
+                    } else {
+                        Text(store.liveReading.voice == "no-access"
+                             ? "Grant Accessibility for live Connection Log tokens"
+                             : "Open Skydive Connection Log for live token burn")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(9)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+            }
+
             if let usage = store.usage {
                 VStack(spacing: 6) {
                     HStack {
@@ -1223,6 +1572,12 @@ struct ExpandedHUDView: View {
         }
         .padding(14)
         .frame(width: 288)
+    }
+
+    private static func fmtTokens(_ n: UInt64) -> String {
+        if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000.0) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
+        return "\(n)"
     }
 }
 

@@ -77,10 +77,17 @@ echo "Installing to $APP_DEST..."
 rm -rf "$APP_DEST"
 cp -R "$SRC_DIR/SkydiveUsage.app" "$APP_DEST"
 
-echo "Installing CLI to $CLI_DEST..."
+echo "Installing CLI tools to $CLI_DIR..."
 mkdir -p "$CLI_DIR"
 cp "$SRC_DIR/skydive-usage" "$CLI_DEST"
 chmod +x "$CLI_DEST"
+if [[ -f "$SRC_DIR/skydive-calibrate" ]]; then
+  cp "$SRC_DIR/skydive-calibrate" "${CLI_DIR}/skydive-calibrate"
+  chmod +x "${CLI_DIR}/skydive-calibrate"
+fi
+if [[ -f "$SRC_DIR/SkydiveMeter.swift" ]]; then
+  cp "$SRC_DIR/SkydiveMeter.swift" "${CLI_DIR}/SkydiveMeter.swift"
+fi
 
 if [[ "$INSTALL_LOGIN" -eq 1 ]]; then
   mkdir -p "${HOME}/Library/LaunchAgents"
