@@ -11,6 +11,8 @@ A tiny, native macOS widget (and CLI) that shows how much **Skydive / Codex** we
 ## Features
 
 - **Matches your Dock** — Dynamically matches the Dock's height and continuous glass corner radius, nestled cleanly into the bottom-left gap without overlapping Dock icons (auto-squishes into a square badge if the Dock gets wide).
+- **Click & drag anywhere** — Drag the widget anywhere across your displays (position is remembered across restarts), or right-click → **Snap to Bottom-Left** to tuck it back beside the Dock.
+- **Auto-hides in full screen** — Automatically disappears over native macOS Full-Screen Spaces and full-screen videos/apps, and reappears when you exit full screen (toggleable via **Hide in Full Screen** in the right-click or menu bar menu).
 - **Click to expand upward** — Reveals your plan tier, exact local reset date/time, weekly cycle elapsed %, credits balance, and model availability.
 - **Multi-monitor aware** — Right-click (or use the menu bar icon) to pin the bottom-left widget to any connected display.
 - **Zero dependencies** — Pure Swift + SwiftUI + AppKit compiled locally with Apple's built-in `swiftc`, plus a zero-dependency Python 3 CLI (`skydive-usage`).

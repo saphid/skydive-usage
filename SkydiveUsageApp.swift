@@ -271,6 +271,16 @@ final class UsageStore: ObservableObject {
     @Published var isHovering = false
     @Published var dockHeight: CGFloat = 61
     @Published var ultraCompact = false
+    @Published var hideInFullScreen: Bool = {
+        if UserDefaults.standard.object(forKey: "skydiveUsage.hideInFullScreen") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "skydiveUsage.hideInFullScreen")
+    }() {
+        didSet {
+            UserDefaults.standard.set(hideInFullScreen, forKey: "skydiveUsage.hideInFullScreen")
+        }
+    }
 
     private var timer: Timer?
 
@@ -347,6 +357,14 @@ final class UsageStore: ObservableObject {
 // MARK: - Floating Bottom-Left HUD Panel
 
 final class FloatingHUDPanel: NSPanel {
+    var onDragEnded: ((NSPoint) -> Void)?
+
+    private var trackingLeftDrag = false
+    private var didDrag = false
+    private var dragStartMouse = NSPoint.zero
+    private var dragStartOrigin = NSPoint.zero
+    private let dragThreshold: CGFloat = 4.0
+
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
@@ -361,8 +379,8 @@ final class FloatingHUDPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = true
         hidesOnDeactivate = false
-        isMovableByWindowBackground = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        isMovableByWindowBackground = false
+        collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
         animationBehavior = .utilityWindow
     }
 
@@ -373,6 +391,59 @@ final class FloatingHUDPanel: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         return frameRect
     }
+
+    func applyFullScreenBehavior(hideInFullScreen: Bool) {
+        if hideInFullScreen {
+            collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+        } else {
+            collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            trackingLeftDrag = true
+            didDrag = false
+            dragStartMouse = NSEvent.mouseLocation
+            dragStartOrigin = frame.origin
+            super.sendEvent(event)
+
+        case .leftMouseDragged:
+            guard trackingLeftDrag else {
+                super.sendEvent(event)
+                return
+            }
+            let current = NSEvent.mouseLocation
+            let dx = current.x - dragStartMouse.x
+            let dy = current.y - dragStartMouse.y
+            if !didDrag && hypot(dx, dy) >= dragThreshold {
+                didDrag = true
+            }
+            if didDrag {
+                setFrameOrigin(NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy))
+            } else {
+                super.sendEvent(event)
+            }
+
+        case .leftMouseUp:
+            guard trackingLeftDrag else {
+                super.sendEvent(event)
+                return
+            }
+            trackingLeftDrag = false
+            if didDrag {
+                didDrag = false
+                onDragEnded?(frame.origin)
+                // Consume mouseUp after drag so releasing never triggers tap-to-expand
+                return
+            }
+            super.sendEvent(event)
+
+        default:
+            super.sendEvent(event)
+        }
+    }
 }
 
 @MainActor
@@ -382,11 +453,25 @@ final class HUDWindowController {
     private let store: UsageStore
     private var cancellables = Set<AnyCancellable>()
     private var screenObserver: Any?
+    private var spaceObserver: Any?
+    private var appObserver: Any?
 
     private let cornerInsetX: CGFloat = 8
     private let cornerInsetY: CGFloat = 5
     private let preferredScreenKey = "skydiveUsage.preferredScreenName"
+    private let customPosEnabledKey = "skydiveUsage.hasCustomPosition"
+    private let customPosXKey = "skydiveUsage.customPosX"
+    private let customPosYKey = "skydiveUsage.customPosY"
+
     private var dockPollTimer: Timer?
+    private var fullScreenTimer: Timer?
+    private var userHidden = false
+    private var hiddenByFullScreen = false
+
+    private var hasCustomPosition: Bool {
+        get { UserDefaults.standard.bool(forKey: customPosEnabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: customPosEnabledKey) }
+    }
 
     init(store: UsageStore) {
         self.store = store
@@ -394,20 +479,37 @@ final class HUDWindowController {
         self.hostingView = NSHostingView(rootView: AnyView(EmptyView()))
         self.hostingView.translatesAutoresizingMaskIntoConstraints = false
         self.panel.contentView = hostingView
+        self.panel.applyFullScreenBehavior(hideInFullScreen: store.hideInFullScreen)
+
+        self.panel.onDragEnded = { [weak self] newOrigin in
+            Task { @MainActor in
+                self?.saveCustomPosition(newOrigin)
+            }
+        }
 
         let rootView = HUDContainerView(
             store: store,
-            onSnapBottomLeft: { [weak self] in self?.pinToBottomLeft(screen: nil, animated: true) },
-            onSelectDisplay: { [weak self] screenName in self?.pinToDisplay(named: screenName, animated: true) }
+            onSnapBottomLeft: { [weak self] in self?.snapToBottomLeft(animated: true) },
+            onSelectDisplay: { [weak self] screenName in self?.pinToDisplay(named: screenName, animated: true) },
+            onHideWidget: { [weak self] in self?.setUserHidden(true) }
         )
         self.hostingView.rootView = AnyView(rootView)
 
-        // Re-fit panel anchored at bottom-left whenever expansion/data/dock metrics change
+        // Re-fit panel anchored at its current bottom-left origin whenever expansion/data/dock metrics change
         store.$isExpanded
             .combineLatest(store.$usage, store.$errorMessage, store.$ultraCompact)
             .receive(on: RunLoop.main)
             .sink { [weak self] _, _, _, _ in
                 self?.resizeKeepingBottomLeftAnchor(animated: true)
+            }
+            .store(in: &cancellables)
+
+        store.$hideInFullScreen
+            .receive(on: RunLoop.main)
+            .sink { [weak self] hide in
+                guard let self else { return }
+                self.panel.applyFullScreenBehavior(hideInFullScreen: hide)
+                self.updateFullScreenVisibility()
             }
             .store(in: &cancellables)
 
@@ -417,41 +519,137 @@ final class HUDWindowController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.syncDockMetricsAndPin(animated: false)
+                self?.handleScreenChange()
             }
         }
 
-        // Gently keep aligned if the Dock grows/shrinks as apps open or close
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        spaceObserver = wsCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateFullScreenVisibility()
+            }
+        }
+        appObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateFullScreenVisibility()
+            }
+        }
+
+        // Gently keep Dock height aligned when anchored to bottom-left
         dockPollTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.syncDockMetricsOnly()
             }
         }
 
-        syncDockMetricsAndPin(animated: false)
-        panel.orderFrontRegardless()
+        // Detect in-space full-screen video/apps (YouTube, games, borderless fullscreen)
+        fullScreenTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateFullScreenVisibility()
+            }
+        }
+
+        syncDockMetrics(for: nil)
+        if hasCustomPosition {
+            restoreCustomPosition()
+        } else {
+            resizeKeepingBottomLeftAnchor(animated: false)
+            pinToBottomLeft(screen: nil, animated: false)
+        }
+        updateFullScreenVisibility()
+        if !userHidden && !hiddenByFullScreen {
+            panel.orderFrontRegardless()
+        }
     }
 
-    var isVisible: Bool { panel.isVisible }
+    var isVisible: Bool { !userHidden && panel.isVisible }
+
+    func setUserHidden(_ hidden: Bool) {
+        userHidden = hidden
+        if hidden {
+            panel.orderOut(nil)
+        } else {
+            hiddenByFullScreen = false
+            if hasCustomPosition {
+                restoreCustomPosition()
+            } else {
+                syncDockMetricsAndPin(animated: false)
+            }
+            updateFullScreenVisibility()
+            if !hiddenByFullScreen {
+                panel.orderFrontRegardless()
+            }
+        }
+    }
 
     func show() {
-        syncDockMetricsAndPin(animated: false)
-        panel.orderFrontRegardless()
+        setUserHidden(false)
     }
 
     func toggleVisibility() {
-        if panel.isVisible {
-            panel.orderOut(nil)
-        } else {
-            show()
+        setUserHidden(!userHidden)
+    }
+
+    func snapToBottomLeft(animated: Bool) {
+        hasCustomPosition = false
+        syncDockMetrics(for: nil)
+        pinToBottomLeft(screen: nil, animated: animated)
+        if !userHidden && !hiddenByFullScreen {
+            panel.orderFrontRegardless()
         }
     }
 
     func pinToDisplay(named name: String, animated: Bool) {
         UserDefaults.standard.set(name, forKey: preferredScreenKey)
+        hasCustomPosition = false
         let target = NSScreen.screens.first(where: { $0.localizedName == name })
         syncDockMetrics(for: target)
         pinToBottomLeft(screen: target, animated: animated)
+        updateFullScreenVisibility()
+    }
+
+    private func saveCustomPosition(_ origin: NSPoint) {
+        hasCustomPosition = true
+        UserDefaults.standard.set(Double(origin.x), forKey: customPosXKey)
+        UserDefaults.standard.set(Double(origin.y), forKey: customPosYKey)
+        if let screenName = panel.screen?.localizedName {
+            UserDefaults.standard.set(screenName, forKey: preferredScreenKey)
+        }
+        updateFullScreenVisibility()
+    }
+
+    private func restoreCustomPosition() {
+        let x = CGFloat(UserDefaults.standard.double(forKey: customPosXKey))
+        let y = CGFloat(UserDefaults.standard.double(forKey: customPosYKey))
+        let size = fittingSize()
+        var origin = NSPoint(x: x, y: y)
+
+        // Ensure the restored origin lands on an existing connected screen
+        let pointCenter = NSPoint(x: x + size.width / 2, y: y + size.height / 2)
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(pointCenter) }) ?? resolvedScreen(nil)
+        if let full = targetScreen?.frame {
+            origin.x = max(full.minX, min(origin.x, full.maxX - size.width))
+            origin.y = max(full.minY, min(origin.y, full.maxY - size.height))
+        }
+        panel.setFrame(NSRect(origin: origin, size: size), display: true, animate: false)
+    }
+
+    private func handleScreenChange() {
+        syncDockMetrics(for: nil)
+        if hasCustomPosition {
+            restoreCustomPosition()
+        } else {
+            pinToBottomLeft(screen: nil, animated: false)
+        }
+        updateFullScreenVisibility()
     }
 
     private func resolvedScreen(_ explicit: NSScreen?) -> NSScreen? {
@@ -465,6 +663,79 @@ final class HUDWindowController {
             return dockScreen
         }
         return NSScreen.screens.first ?? NSScreen.main
+    }
+
+    /// Detects whether any app/video is currently full-screen on the display hosting this widget.
+    private func isFullScreenOnWidgetScreen() -> Bool {
+        guard let screen = panel.screen ?? resolvedScreen(nil),
+              let primaryHeight = NSScreen.screens.first?.frame.height else {
+            return false
+        }
+
+        // Convert AppKit bottom-up screen.frame to CoreGraphics top-down screen rect
+        let cgScreen = CGRect(
+            x: screen.frame.minX,
+            y: primaryHeight - screen.frame.maxY,
+            width: screen.frame.width,
+            height: screen.frame.height
+        )
+
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+
+        let ignoredOwners: Set<String> = [
+            "Window Server", "Dock", "Control Center", "SystemUIServer",
+            "Wallpaper", "Skydive Usage", "Finder", "Notification Center",
+            "Cua Driver", "Skydive"
+        ]
+
+        for entry in list {
+            let owner = entry[kCGWindowOwnerName as String] as? String ?? ""
+            if ignoredOwners.contains(owner) { continue }
+            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  app.activationPolicy == .regular else {
+                continue
+            }
+            let layer = entry[kCGWindowLayer as String] as? Int ?? 0
+            if layer < 0 || layer > 25 { continue }
+            let alpha = entry[kCGWindowAlpha as String] as? Double ?? 1.0
+            if alpha <= 0.01 { continue }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+                continue
+            }
+
+            // A true full-screen window covers the entire display including the menu bar band
+            let matchesOrigin = abs(bounds.minX - cgScreen.minX) <= 2 && abs(bounds.minY - cgScreen.minY) <= 2
+            let matchesSize = bounds.width >= cgScreen.width - 2 && bounds.height >= cgScreen.height - 2
+            if matchesOrigin && matchesSize {
+                return true
+            }
+        }
+        return false
+    }
+
+    func updateFullScreenVisibility() {
+        guard !userHidden else { return }
+        if !store.hideInFullScreen {
+            if hiddenByFullScreen {
+                hiddenByFullScreen = false
+                panel.orderFrontRegardless()
+            }
+            return
+        }
+
+        let fullScreenNow = isFullScreenOnWidgetScreen()
+        if fullScreenNow && !hiddenByFullScreen {
+            hiddenByFullScreen = true
+            panel.orderOut(nil)
+        } else if !fullScreenNow && hiddenByFullScreen {
+            hiddenByFullScreen = false
+            panel.orderFrontRegardless()
+        }
     }
 
     /// Reads the live Dock glass rect via Accessibility (when permitted) to match its height & avoid overlap.
@@ -491,7 +762,6 @@ final class HUDWindowController {
             if let p = posRef { AXValueGetValue(p as! AXValue, .cgPoint, &pt) }
             if let s = sizeRef { AXValueGetValue(s as! AXValue, .cgSize, &sz) }
             if sz.width > 40 && sz.height > 20 {
-                // Verify this Dock rect is horizontally within this screen
                 if pt.x >= screen.frame.minX - 20 && pt.x < screen.frame.maxX {
                     return CGRect(origin: pt, size: sz)
                 }
@@ -506,7 +776,7 @@ final class HUDWindowController {
         var targetHeight: CGFloat = band > 20 ? max(46, min(78, band - 6)) : 56
         var shouldUltraCompact = false
 
-        if let dockRect = liveDockRect(on: screen) {
+        if !hasCustomPosition, let dockRect = liveDockRect(on: screen) {
             targetHeight = max(46, min(78, dockRect.height))
             let availableLeftGap = dockRect.minX - screen.frame.minX - cornerInsetX - 10
             shouldUltraCompact = availableLeftGap < 134
@@ -521,6 +791,7 @@ final class HUDWindowController {
     }
 
     private func syncDockMetricsOnly() {
+        guard !hasCustomPosition else { return }
         let prevH = store.dockHeight
         let prevCompact = store.ultraCompact
         syncDockMetrics(for: nil)
@@ -563,8 +834,12 @@ final class HUDWindowController {
         let size = fittingSize()
         var origin = panel.frame.origin
         if let fullFrame = (panel.screen ?? resolvedScreen(nil))?.frame {
-            origin.x = max(fullFrame.minX + cornerInsetX, min(origin.x, fullFrame.maxX - size.width - cornerInsetX))
-            origin.y = max(fullFrame.minY + cornerInsetY, min(origin.y, fullFrame.maxY - size.height - cornerInsetY))
+            let minX = hasCustomPosition ? fullFrame.minX : fullFrame.minX + cornerInsetX
+            let minY = hasCustomPosition ? fullFrame.minY : fullFrame.minY + cornerInsetY
+            let maxX = hasCustomPosition ? fullFrame.maxX - size.width : fullFrame.maxX - size.width - cornerInsetX
+            let maxY = hasCustomPosition ? fullFrame.maxY - size.height : fullFrame.maxY - size.height - cornerInsetY
+            origin.x = max(minX, min(origin.x, maxX))
+            origin.y = max(minY, min(origin.y, maxY))
         }
         let target = NSRect(origin: origin, size: size)
         panel.setFrame(target, display: true, animate: animated)
@@ -596,6 +871,7 @@ struct HUDContainerView: View {
     @ObservedObject var store: UsageStore
     let onSnapBottomLeft: () -> Void
     let onSelectDisplay: (String) -> Void
+    let onHideWidget: () -> Void
 
     private var cornerRadius: CGFloat {
         store.isExpanded ? 16 : min(22, store.dockHeight * 0.31)
@@ -640,6 +916,13 @@ struct HUDContainerView: View {
                         }
                     }
                 }
+            }
+            Divider()
+            Button(store.hideInFullScreen ? "✓ Hide in Full Screen" : "Hide in Full Screen") {
+                store.hideInFullScreen.toggle()
+            }
+            Button("Hide Widget") {
+                onHideWidget()
             }
             Divider()
             Button("Open ChatGPT Usage") {
@@ -950,7 +1233,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = UsageStore()
     var hudController: HUDWindowController?
     private var statusItem: NSStatusItem?
+    private var hideInFullScreenMenuItem: NSMenuItem?
     private var labelCancellable: AnyCancellable?
+    private var fullScreenMenuCancellable: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         hudController = HUDWindowController(store: store)
@@ -962,8 +1247,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.statusItem = item
 
         let menu = NSMenu()
-        menu.addItem(withTitle: "Show / Hide Bottom-Left HUD", action: #selector(toggleHUD), keyEquivalent: "h")
-        menu.addItem(withTitle: "Snap HUD to Bottom-Left", action: #selector(snapHUD), keyEquivalent: "l")
+        menu.addItem(withTitle: "Show / Hide Widget", action: #selector(toggleHUD), keyEquivalent: "h")
+        menu.addItem(withTitle: "Snap to Bottom-Left", action: #selector(snapHUD), keyEquivalent: "l")
+
+        let fsItem = NSMenuItem(title: "Hide in Full Screen", action: #selector(toggleHideInFullScreen), keyEquivalent: "f")
+        fsItem.state = store.hideInFullScreen ? .on : .off
+        fsItem.target = self
+        menu.addItem(fsItem)
+        self.hideInFullScreenMenuItem = fsItem
+
         if NSScreen.screens.count > 1 {
             let displayItem = NSMenuItem(title: "Pin to Display", action: nil, keyEquivalent: "")
             let sub = NSMenu()
@@ -991,6 +1283,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _, _ in
                 self?.updateStatusButton()
             }
+        fullScreenMenuCancellable = store.$hideInFullScreen
+            .receive(on: RunLoop.main)
+            .sink { [weak self] hide in
+                self?.hideInFullScreenMenuItem?.state = hide ? .on : .off
+            }
     }
 
     private func updateStatusButton() {
@@ -1004,8 +1301,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hudController?.toggleVisibility()
     }
 
+    @objc private func toggleHideInFullScreen() {
+        store.hideInFullScreen.toggle()
+    }
+
     @objc private func snapHUD() {
-        hudController?.pinToBottomLeft(screen: nil, animated: true)
+        hudController?.snapToBottomLeft(animated: true)
     }
 
     @objc private func pinDisplayFromMenu(_ sender: NSMenuItem) {
