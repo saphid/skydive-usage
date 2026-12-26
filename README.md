@@ -64,6 +64,14 @@ Both commands use `--cache-pct` for the assumed share of cached input tokens (de
 
 Fresh estimates and `--watch` calculate rates from session logs without loading past ledger observations from any Mac. Watch still appends new observations. Run `skydive-calibrate` or `skydive-calibrate --json` to analyze the full ledger.
 
+### Session history and retention
+
+`skydive-calibrate` reads JSONL files in `sessions/` and `archived_sessions/` under both `~/.codex/` and `~/.codex-t3/` on each participating Mac. It includes token events dated **2026-12-08 or later** in calibration. Earlier events can be absent from a report even when the files are still on disk.
+
+Skydive Usage has no session expiry or size limit. Calibration leaves the source files untouched, and build, install and uninstall scripts leave those directories alone. The widget and `--watch` record usage observations in `token-calibration.jsonl`. Neither that ledger nor the refreshed rates in `calibration.json` can restore conversations.
+
+If you need six months of history, keep both active and archived sessions for at least six months in the tools that manage them. This project cannot enforce that period. To check Skydive's behavior offline, run `python3 -I tests/test_cli.py CalibrationTests.test_calibration_filters_events_but_preserves_session_files -v`. It checks file contents and modification times in a temporary home.
+
 ### Replay calibration tasks offline
 
 Run `python3 -I tests/test_cli.py PeerCalibrationTests -v` to score a proposed change to `skydive-calibrate`. Give one point per passing task. These cases preserve the peer checks from [#3](https://github.com/saphid/skydive-usage/pull/3), [#4](https://github.com/saphid/skydive-usage/pull/4) and [#5](https://github.com/saphid/skydive-usage/pull/5).
