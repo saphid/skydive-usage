@@ -113,6 +113,7 @@ for path in sorted(files):
         pass
 
 ledger = []
+ledger_fields = ("ts", "host", "tokens_in", "tokens_out", "used_percent", "reset_at")
 lp = os.path.expanduser("~/.local/state/skydive-usage/token-calibration.jsonl")
 if "--skip-ledger" not in sys.argv and os.path.isfile(lp):
     try:
@@ -124,13 +125,13 @@ if "--skip-ledger" not in sys.argv and os.path.isfile(lp):
                 try:
                     row = json.loads(line)
                     row.setdefault("host", host)
-                    ledger.append(row)
+                    ledger.append({key: row[key] for key in ledger_fields if key in row})
                 except Exception:
                     pass
     except OSError:
         pass
 
-print(json.dumps({"host": host, "files": len(files), "events": events, "ledger": ledger}))
+print(json.dumps({"host": host, "files": len(files), "events": events, "ledger": ledger}, separators=(",", ":")))
 """
 
 
