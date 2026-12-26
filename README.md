@@ -51,6 +51,17 @@ skydive-usage --json   # Normalized JSON (no PII/tokens)
 skydive-usage --raw    # Raw redacted API response
 ```
 
+### Repeat token estimates
+
+```bash
+skydive-calibrate --estimate 100000 10000              # Refresh calibration and estimate
+skydive-calibrate --estimate 200000 15000 --saved-rate # Reuse the saved Pro Max rate
+```
+
+`--saved-rate` reads the last Pro Max rate from `~/.local/state/skydive-usage/calibration.json`. It skips session logs, the ledger, and SSH, and leaves the file unchanged. The saved rate can be stale or the default if calibration had too few samples. Run without `--saved-rate` to refresh it or recover from a missing or invalid file.
+
+Both commands use `--cache-pct` for the assumed share of cached input tokens (default 90%). Choose peers with `--hosts` or `--local-only` when refreshing.
+
 ## How It Works
 
 Skydive shares your unified ChatGPT/Codex usage quota via the same endpoint and headers `Skydive.app` uses:

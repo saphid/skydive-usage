@@ -1,4 +1,9 @@
+import json
+import os
 import runpy
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -37,6 +42,44 @@ class CliTests(unittest.TestCase):
         result = calibrate["analyze_skydive_ledger"](rows)
         self.assertEqual(result["median_in_per_pct"], 30)
         self.assertEqual(result["median_out_per_pct"], 5)
+
+
+class SavedRateTests(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        self.config = self.home / ".local/state/skydive-usage/calibration.json"
+        self.config.parent.mkdir(parents=True)
+
+    def estimate(self):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "skydive-calibrate"), "--estimate", "100000", "10000",
+             "--saved-rate", "--cache-pct", "50"],
+            env={"HOME": str(self.home), "PATH": os.defpath},
+            text=True, capture_output=True, timeout=5,
+        )
+
+    def test_saved_rate_uses_requested_cache_percentage_without_refreshing(self):
+        saved = json.dumps({"credits_per_pct_promax": 200, "cache_hit_ratio": 0.9})
+        self.config.write_text(saved)
+        result = self.estimate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("saved", result.stdout)
+        self.assertIn("20.500 cr", result.stdout)
+        self.assertIn("0.1025%", result.stdout)
+        self.assertEqual(self.config.read_text(), saved)
+
+    def test_unavailable_rate_fails_without_recalibrating(self):
+        for value in (None, "{", "{}", "[]", '{"credits_per_pct_promax": true}',
+                      '{"credits_per_pct_promax": 0}', '{"credits_per_pct_promax": NaN}'):
+            with self.subTest(value=value):
+                if value is not None:
+                    self.config.write_text(value)
+                result = self.estimate()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("calibration.json", result.stderr)
+                self.assertEqual(self.config.read_text() if self.config.exists() else None, value)
 
 
 if __name__ == "__main__":
