@@ -82,6 +82,19 @@ class CalibrationTests(unittest.TestCase):
         self.assertIn("0.1290%", result.stdout)
         self.assertEqual(json.loads(self.config.read_text())["credits_per_pct_promax"], 100)
 
+    def test_extractor_sends_only_fields_needed_for_ledger_correlation(self):
+        ledger = self.config.with_name("token-calibration.jsonl")
+        fields = dict(ts="01", host="fixture", reset_at=600, used_percent=0, tokens_in=0, tokens_out=2)
+        row = dict(fields, plan="pro", voice="idle", log_open=False, credits_balance=None, extra="unused")
+        ledger.write_text(json.dumps(row) + '\n{"ts":"02"}\n')
+        extractor = runpy.run_path(str(ROOT / "skydive-calibrate"))["REMOTE_EXTRACTOR"]
+        raw = subprocess.check_output(
+            [sys.executable, "-"], input=extractor, text=True, timeout=5,
+            env={"HOME": str(self.home), "PATH": os.defpath},
+        )
+        payload = json.loads(raw)
+        self.assertEqual(payload["ledger"], [fields, {"ts": "02", "host": payload["host"]}])
+
     def test_json_report_still_correlates_observations(self):
         ledger = self.config.with_name("token-calibration.jsonl")
         ledger.write_text(
