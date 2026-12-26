@@ -22,7 +22,7 @@ struct Reading: Encodable {
     var output: UInt64?
     var stale = false
 
-    mutating func inspect(_ parts: [String], button: Bool) {
+    mutating func inspect(_ parts: [String], button: Bool, inLog: Bool) {
         let clean = parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && $0.utf8.count < 110 }
         if button {
@@ -37,7 +37,7 @@ struct Reading: Encodable {
                 }
             }
         }
-        guard logOpen else { return }
+        guard inLog else { return }
         if clean.contains(where: { $0.localizedCaseInsensitiveContains("last reported") }) { stale = true }
         for text in clean + [clean.joined(separator: " ")] {
             let range = NSRange(text.startIndex..., in: text)
@@ -70,7 +70,7 @@ func inspectWindows<Element>(_ windows: [Element], attr: (Element, String) -> An
         var sibling: String?
         if role == "AXButton" || (log && ["AXGroup","AXStaticText","AXValueIndicator"].contains(role)) {
             let values = ["AXDescription","AXTitle","AXValue"].compactMap { attr(element, $0) as? String }
-            result.inspect(values, button: role == "AXButton")
+            result.inspect(values, button: role == "AXButton", inLog: log)
             if log {
                 sibling = values.first { value in
                     ["frame input tokens","frame output tokens"].contains(value.lowercased()) ||
@@ -83,7 +83,7 @@ func inspectWindows<Element>(_ windows: [Element], attr: (Element, String) -> An
             for child in children.prefix(60) {
                 let current = visit(child, depth + 1, log)
                 if log, let a = previous, let b = current, a.lowercased().hasPrefix("frame ") {
-                    result.inspect([a,b], button: false)
+                    result.inspect([a,b], button: false, inLog: log)
                 }
                 previous = current
             }
@@ -102,14 +102,13 @@ func inspectWindows<Element>(_ windows: [Element], attr: (Element, String) -> An
 
 if CommandLine.arguments.contains("--test") {
     var test = Reading()
-    test.inspect(["Listening"], button: true)
+    test.inspect(["Listening"], button: true, inLog: false)
     precondition(test.voice == "listening")
-    test.inspect(["Frame input tokens", "500"], button: false)
+    test.inspect(["Frame input tokens", "500"], button: false, inLog: false)
     precondition(test.input == nil)
-    test.logOpen = true
-    test.inspect(["Frame input tokens", "1,234,567"], button: false)
-    test.inspect(["Frame output tokens: 4\u{202f}890"], button: false)
-    test.inspect(["Frame output tokens: 5.4k"], button: false)
+    test.inspect(["Frame input tokens", "1,234,567"], button: false, inLog: true)
+    test.inspect(["Frame output tokens: 4\u{202f}890"], button: false, inLog: true)
+    test.inspect(["Frame output tokens: 5.4k"], button: false, inLog: true)
     precondition(test.input == 1234567 && test.output == 4890)
 
     let log: [String: Any] = ["AXTitle": "Connection Log", "AXChildren": [
