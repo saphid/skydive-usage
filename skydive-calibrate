@@ -8,7 +8,7 @@ or via --hosts) so multi-machine quota burn never biases the correlation.
 
 Modes:
   skydive-calibrate                         Calibrate across local + peer Macs & write calibration.json
-  skydive-calibrate --estimate IN OUT       Extrapolate credits & % from known input/output tokens
+  skydive-calibrate --estimate IN OUT [--saved-rate]  Estimate with a fresh or saved calibration
   skydive-calibrate --watch [--duration S]  Log Connection Log tokens + wham/usage % to ledger live
 """
 
@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import runpy
 import socket
@@ -419,10 +420,20 @@ def fetch_account_usage() -> dict[str, Any] | None:
         return None
 
 
+def print_estimate(total_in: float, out: float, cache_pct: float, promax_cr: float, source: str) -> None:
+    cache_ratio = max(0.0, min(1.0, cache_pct / 100.0))
+    print(f"Extrapolation for {int(total_in):,} in + {int(out):,} out ({cache_pct:.0f}% cached, Pro Max = {promax_cr:.1f} cr/1%, {source})")
+    for key in ("gpt-6.3-astra", "gpt-6.1-sol", "realtime-2.1-text-vision", "gpt-6-luna"):
+        r = extrapolate_from_total_in_out(total_in, out, cache_ratio, promax_cr, key)
+        print(f"  {RATE_CARDS[key]['label']:32s} | {r['credits']:>8.3f} cr | {r['pct']:>7.4f}% of Pro Max week")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Multi-Mac Skydive/Codex token <-> credit <-> weekly %% calibrator.")
     parser.add_argument("--estimate", nargs=2, type=float, metavar=("INPUT_TOKENS", "OUTPUT_TOKENS"),
                         help="Estimate credits & Pro Max %% for given input and output token totals")
+    parser.add_argument("--saved-rate", action="store_true",
+                        help="Use the last saved Pro Max rate for --estimate without scanning logs or contacting peers")
     parser.add_argument("--watch", action="store_true",
                         help="Log live Connection Log tokens + wham/usage %% to persistent ledger")
     parser.add_argument("--duration", type=int, metavar="SEC", help="Optional duration for --watch")
@@ -436,6 +447,19 @@ def main() -> int:
     parser.add_argument("--local-only", action="store_true", help="Do not query peer Macs over SSH")
     parser.add_argument("--json", action="store_true", help="Output JSON")
     args = parser.parse_args()
+
+    if args.saved_rate:
+        if not args.estimate or args.watch or args.hosts is not None or args.local_only:
+            parser.error("--saved-rate requires --estimate without --watch, --hosts or --local-only")
+        try:
+            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            rate = saved["credits_per_pct_promax"]
+            if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
+                raise ValueError
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            parser.error("No valid Pro Max rate in calibration.json. Run skydive-calibrate without --saved-rate first.")
+        print_estimate(*args.estimate, args.cache_pct, rate, "saved rate")
+        return 0
 
     peers = default_peer_hosts() if args.hosts is None else args.hosts
     fleet = collect_fleet_data(peers, local_only=args.local_only)
@@ -505,12 +529,7 @@ def main() -> int:
         return 0
 
     if args.estimate:
-        total_in, out = args.estimate
-        cache_ratio = max(0.0, min(1.0, args.cache_pct / 100.0))
-        print(f"Extrapolation for {int(total_in):,} in + {int(out):,} out ({args.cache_pct:.0f}% cached, Pro Max = {promax_cr:.1f} cr/1%, hosts={','.join(cal['hosts_ok'])})")
-        for key in ("gpt-6.3-astra", "gpt-6.1-sol", "realtime-2.1-text-vision", "gpt-6-luna"):
-            r = extrapolate_from_total_in_out(total_in, out, cache_ratio, promax_cr, key)
-            print(f"  {RATE_CARDS[key]['label']:32s} | {r['credits']:>8.3f} cr | {r['pct']:>7.4f}% of Pro Max week")
+        print_estimate(*args.estimate, args.cache_pct, promax_cr, f"hosts={','.join(cal['hosts_ok'])}")
         return 0
 
     if args.json:
