@@ -64,6 +64,32 @@ Both commands use `--cache-pct` for the assumed share of cached input tokens (de
 
 Fresh estimates and `--watch` calculate rates from session logs without loading past ledger observations from any Mac. Watch still appends new observations. Run `skydive-calibrate` or `skydive-calibrate --json` to analyze the full ledger.
 
+### Replay calibration tasks offline
+
+Run `python3 -I tests/test_cli.py PeerCalibrationTests -v` to score a proposed change to `skydive-calibrate`. Give one point per passing task. These cases preserve the peer checks from [#3](https://github.com/saphid/skydive-usage/pull/3), [#4](https://github.com/saphid/skydive-usage/pull/4) and [#5](https://github.com/saphid/skydive-usage/pull/5).
+
+| Task | What must hold |
+| --- | --- |
+| Reuse a saved rate | Estimate with 200 credits per point, leave the file unchanged and invoke no collectors. |
+| Refresh an estimate | Recover 100 credits per point from the peer's session without opening either ledger. |
+| Start watch | Refresh the same rate without reading history and append one sample to the local ledger. |
+| Report a crossing | Transfer only correlation fields and attribute 70 input and 3 output tokens to the peer. |
+
+The tests create temporary homes, configure one synthetic peer and run the CLI's Python extractor locally in place of SSH. Account and meter readings are synthetic. This scores code behavior, including extractor file opens and returned rows. It doesn't measure model behavior, network transport or live sampling.
+
+To replay a historical baseline in a full clone, copy the current test file into a temporary directory and supply just the older CLI. The revision below passes only the saved-rate task. Use `54670a3` for three passes or `ab02c4f` for all four.
+
+```bash
+(
+  replay=$(mktemp -d) || exit 1
+  trap 'rm -rf "$replay"' EXIT
+  mkdir "$replay/tests" &&
+  cp tests/test_cli.py "$replay/tests/" &&
+  git show 25682e2:skydive-calibrate > "$replay/skydive-calibrate" &&
+  python3 -I "$replay/tests/test_cli.py" PeerCalibrationTests -v
+)
+```
+
 ## How It Works
 
 Skydive shares your unified ChatGPT/Codex usage quota via the same endpoint and headers `Skydive.app` uses:

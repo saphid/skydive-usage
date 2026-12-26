@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import runpy
@@ -5,10 +6,26 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def write_session(home):
+    sessions = home / ".codex/sessions"
+    sessions.mkdir(parents=True)
+    with (sessions / "session.jsonl").open("w") as f:
+        print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6.3-astra"))), file=f)
+        for pct in range(3):
+            payload = dict(
+                type="token_count",
+                info=dict(total_token_usage=dict(input_tokens=500000 * pct)),
+                rate_limits=dict(plan_type="promax", primary=dict(used_percent=pct, resets_at=600)),
+            )
+            print(json.dumps(dict(timestamp=f"2026-12-10T00:00:0{pct}Z", type="event_msg", payload=payload)), file=f)
 
 
 class CliTests(unittest.TestCase):
@@ -63,18 +80,7 @@ class CalibrationTests(unittest.TestCase):
         return self.calibrate("--estimate", "100000", "10000", "--saved-rate", "--cache-pct", "50")
 
     def test_fresh_estimate_uses_sessions_even_with_unusable_ledger(self):
-        sessions = self.home / ".codex/sessions"
-        sessions.mkdir(parents=True)
-        with (sessions / "session.jsonl").open("w") as f:
-            print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6.3-astra"))), file=f)
-            for pct in range(3):
-                payload = dict(
-                    type="token_count",
-                    info=dict(total_token_usage=dict(input_tokens=500000 * pct)),
-                    rate_limits=dict(plan_type="promax", primary=dict(used_percent=pct, resets_at=600)),
-                )
-                print(json.dumps(dict(timestamp=f"2026-12-10T00:00:0{pct}Z", type="event_msg", payload=payload)), file=f)
-
+        write_session(self.home)
         ledger = self.config.with_name("token-calibration.jsonl")
         ledger.write_text('{"used_percent": 1, "reset_at": "invalid"}\n')
         result = self.calibrate("--local-only", "--estimate", "100000", "10000")
@@ -127,6 +133,123 @@ class CalibrationTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("calibration.json", result.stderr)
                 self.assertEqual(self.config.read_text() if self.config.exists() else None, value)
+
+
+WATCH_EXTRACTOR = """
+import socket, sys
+host = sys.argv.pop(1)
+sys.argv[0] = "-"
+socket.gethostname = lambda: host
+
+def observe(event, args):
+    if event == "open" and str(args[0]).endswith("/token-calibration.jsonl"):
+        print("opened ledger", file=sys.stderr)
+
+sys.addaudithook(observe)
+exec(sys.stdin.read())
+"""
+
+
+class PeerCalibrationTests(unittest.TestCase):
+    """Replay calibration tasks with one configured peer and no live services."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "local"
+        self.peer = Path(tmp.name) / "peer"
+        peers = self.home / ".config/skydive-usage/peers"
+        peers.parent.mkdir(parents=True)
+        peers.write_text("peer.invalid\n")
+        write_session(self.peer)  # Only the peer can supply the non-default rate.
+        self.ledger = Path(".local/state/skydive-usage/token-calibration.jsonl")
+        for home in (self.home, self.peer):
+            path = home / self.ledger
+            path.parent.mkdir(parents=True)
+            path.write_text('{"ts":"01","reset_at":600,"used_percent":1,"tokens_in":10,"tokens_out":2}\n')
+        self.config = (self.home / self.ledger).with_name("calibration.json")
+        self.tools = Mock(side_effect=self.extract)
+        self.ledger_reads = set()
+        self.transfers = {}
+
+    def extract(self, command, *, input, **kwargs):
+        # Run the actual stdin program and forwarded arguments in separate homes.
+        if command[0] == "ssh":
+            home = self.peer
+            start = command.index("peer.invalid")
+            self.assertEqual(command[start + 1], "python3 -")
+            args = command[start + 2:]
+        else:
+            self.assertEqual(command[:2], [sys.executable, "-"])
+            home = self.home
+            args = command[2:]
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", WATCH_EXTRACTOR, home.name, *args], cwd=home,
+            env={"HOME": str(home), "PATH": ""}, timeout=5, check=True,
+            input=input, text=True, capture_output=True,
+        )
+        if "opened ledger" in result.stderr.splitlines():
+            self.ledger_reads.add(home.name)
+        self.transfers.setdefault(home.name, []).extend(json.loads(result.stdout)["ledger"])
+        return result.stdout
+
+    def calibrate(self, *args):
+        output = io.StringIO()
+        script = str(ROOT / "skydive-calibrate")
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {"HOME": str(self.home), "PATH": ""}, clear=True))
+            stack.enter_context(patch.object(sys, "argv", [script, *args]))
+            stack.enter_context(redirect_stdout(output))
+            stack.enter_context(patch("socket.gethostname", return_value="local"))
+            stack.enter_context(patch("subprocess.check_output", self.tools))
+            stack.enter_context(patch("time.sleep", side_effect=KeyboardInterrupt))
+            main = runpy.run_path(script)["main"]
+            # Stop watch after one synthetic reading, before it can sleep.
+            main.__globals__.update(
+                fetch_account_usage=lambda: {"used_percent": 2, "reset_at": 600},
+                read_skydive_tokens=lambda: {"input": 80, "output": 5},
+            )
+            self.assertEqual(main(), 0)
+        return output.getvalue()
+
+    def test_saved_estimate_never_collects(self):
+        saved = '{"credits_per_pct_promax": 200}'
+        self.config.write_text(saved)
+        output = self.calibrate("--estimate", "100000", "10000", "--saved-rate")
+        self.assertEqual(self.tools.call_count, 0)
+        self.assertIn("0.0645%", output)
+        self.assertEqual(self.config.read_text(), saved)
+
+    def test_fresh_estimate_uses_peer_sessions_without_ledger(self):
+        output = self.calibrate("--estimate", "100000", "10000")
+        self.assertEqual(self.ledger_reads, set())
+        self.assertEqual(self.transfers, {"local": [], "peer": []})
+        self.assertIn("0.1290%", output)
+        self.assertEqual(json.loads(self.config.read_text())["credits_per_pct_promax"], 100)
+
+    def test_watch_skips_history_and_appends_one_sample(self):
+        path = self.home / self.ledger
+        original = path.read_text()
+        self.calibrate("--watch", "--duration", "5")
+        self.assertEqual(self.ledger_reads, set())
+        self.assertEqual(self.transfers, {"local": [], "peer": []})
+        self.assertEqual(json.loads(self.config.read_text())["credits_per_pct_promax"], 100)
+        updated = path.read_text()
+        self.assertTrue(updated.startswith(original))
+        sample = json.loads(updated[len(original):])
+        self.assertEqual((sample["tokens_in"], sample["tokens_out"], sample["used_percent"]), (80, 5, 2))
+
+    def test_report_correlates_only_required_peer_fields(self):
+        fields = dict(ts="02", reset_at=600, used_percent=2, tokens_in=80, tokens_out=5)
+        with (self.peer / self.ledger).open("a") as f:
+            print(json.dumps(dict(fields, voice="idle", extra="unused")), file=f)
+        report = json.loads(self.calibrate("--json"))["skydive_ledger"]
+        self.assertEqual(self.ledger_reads, {"local", "peer"})
+        self.assertEqual(self.transfers["peer"][-1], dict(fields, host="peer"))
+        self.assertEqual(report["rows"], 3)
+        self.assertEqual(report["crossings"][0]["hosts"], ["peer"])
+        self.assertEqual(report["median_in_per_pct"], 70)
+        self.assertEqual(report["median_out_per_pct"], 3)
 
 
 if __name__ == "__main__":
