@@ -44,7 +44,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result["median_out_per_pct"], 5)
 
 
-class SavedRateTests(unittest.TestCase):
+class CalibrationTests(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
@@ -52,13 +52,47 @@ class SavedRateTests(unittest.TestCase):
         self.config = self.home / ".local/state/skydive-usage/calibration.json"
         self.config.parent.mkdir(parents=True)
 
-    def estimate(self):
+    def calibrate(self, *args):
         return subprocess.run(
-            [sys.executable, str(ROOT / "skydive-calibrate"), "--estimate", "100000", "10000",
-             "--saved-rate", "--cache-pct", "50"],
+            [sys.executable, str(ROOT / "skydive-calibrate"), *args],
             env={"HOME": str(self.home), "PATH": os.defpath},
             text=True, capture_output=True, timeout=5,
         )
+
+    def estimate(self):
+        return self.calibrate("--estimate", "100000", "10000", "--saved-rate", "--cache-pct", "50")
+
+    def test_fresh_estimate_uses_sessions_even_with_unusable_ledger(self):
+        sessions = self.home / ".codex/sessions"
+        sessions.mkdir(parents=True)
+        with (sessions / "session.jsonl").open("w") as f:
+            print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6.3-astra"))), file=f)
+            for pct in range(3):
+                payload = dict(
+                    type="token_count",
+                    info=dict(total_token_usage=dict(input_tokens=500000 * pct)),
+                    rate_limits=dict(plan_type="promax", primary=dict(used_percent=pct, resets_at=600)),
+                )
+                print(json.dumps(dict(timestamp=f"2026-12-10T00:00:0{pct}Z", type="event_msg", payload=payload)), file=f)
+
+        ledger = self.config.with_name("token-calibration.jsonl")
+        ledger.write_text('{"used_percent": 1, "reset_at": "invalid"}\n')
+        result = self.calibrate("--local-only", "--estimate", "100000", "10000")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0.1290%", result.stdout)
+        self.assertEqual(json.loads(self.config.read_text())["credits_per_pct_promax"], 100)
+
+    def test_json_report_still_correlates_observations(self):
+        ledger = self.config.with_name("token-calibration.jsonl")
+        ledger.write_text(
+            '{"ts":"01","reset_at":600,"used_percent":1,"tokens_in":10,"tokens_out":2}\n'
+            '{"ts":"02","reset_at":600,"used_percent":2,"tokens_in":80,"tokens_out":5}\n'
+        )
+        result = self.calibrate("--local-only", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)["skydive_ledger"]
+        self.assertEqual(report["rows"], 2)
+        self.assertEqual(report["median_in_per_pct"], 70)
 
     def test_saved_rate_uses_requested_cache_percentage_without_refreshing(self):
         saved = json.dumps({"credits_per_pct_promax": 200, "cache_hit_ratio": 0.9})
