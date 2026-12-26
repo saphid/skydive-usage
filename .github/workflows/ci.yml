@@ -13,8 +13,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      portable: ${{ steps.diff.outputs.portable }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Check both paths of a rename. A missing base keeps the macOS default.
+          paths=$(git diff --name-only --no-renames "$BASE" HEAD --) || exit 0
+          while IFS= read -r path; do
+            case "$path" in
+              README.md|skydive-usage|skydive-calibrate|tests/test_cli.py) ;;
+              *) exit 0 ;;
+            esac
+          done <<< "$paths"
+          echo 'portable=true' >> "$GITHUB_OUTPUT"
+
   check:
-    runs-on: macos-15
+    needs: changes
+    # Pushes skip classification and always run the full suite.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.portable == 'true' && 'ubuntu-24.04' || 'macos-15' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -28,6 +56,8 @@ jobs:
       - name: Test CLI calculations
         run: python3 tests/test_cli.py -v
       - name: Test Connection Log parsing
+        if: runner.os == 'macOS'
         run: swift SkydiveMeter.swift --test
       - name: Build the widget
+        if: runner.os == 'macOS'
         run: ./build-app.sh
