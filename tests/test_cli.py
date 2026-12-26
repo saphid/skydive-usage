@@ -88,17 +88,42 @@ class CalibrationTests(unittest.TestCase):
         self.assertIn("0.1290%", result.stdout)
         self.assertEqual(json.loads(self.config.read_text())["credits_per_pct_promax"], 100)
 
-    def test_extractor_sends_only_fields_needed_for_ledger_correlation(self):
-        ledger = self.config.with_name("token-calibration.jsonl")
-        fields = dict(ts="01", host="fixture", reset_at=600, used_percent=0, tokens_in=0, tokens_out=2)
-        row = dict(fields, plan="pro", voice="idle", log_open=False, credits_balance=None, extra="unused")
-        ledger.write_text(json.dumps(row) + '\n{"ts":"02"}\n')
+    def extract(self):
         extractor = runpy.run_path(str(ROOT / "skydive-calibrate"))["REMOTE_EXTRACTOR"]
         raw = subprocess.check_output(
             [sys.executable, "-"], input=extractor, text=True, timeout=5,
             env={"HOME": str(self.home), "PATH": os.defpath},
         )
-        payload = json.loads(raw)
+        return json.loads(raw)
+
+    def test_calibration_filters_events_but_preserves_session_files(self):
+        before = {}
+        cutoff = "2026-12-08T00:00:00Z"
+        samples = {"old": "2025-12-07T00:00:00Z", "just_before": "2026-12-07T23:59:59Z", "at": cutoff}
+        payload = dict(type="token_count", info=dict(total_token_usage=dict(input_tokens=1)))
+        for root in (".codex", ".codex-t3"):
+            for folder in ("sessions", "archived_sessions"):
+                directory = self.home / root / folder
+                directory.mkdir(parents=True)
+                for name, ts in samples.items():
+                    path = directory / f"{name}.jsonl"
+                    path.write_text(json.dumps(dict(timestamp=ts, type="event_msg", payload=payload)) + "\n")
+                    if name == "old":
+                        os.utime(path, (0, 0))
+                    before[path] = (path.read_bytes(), path.stat().st_mtime_ns)
+
+        result = self.extract()
+        self.assertEqual(result["files"], 12)
+        self.assertEqual([event[0] for event in result["events"]], [cutoff] * 4)
+        for path, original in before.items():
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), original, path)
+
+    def test_extractor_sends_only_fields_needed_for_ledger_correlation(self):
+        ledger = self.config.with_name("token-calibration.jsonl")
+        fields = dict(ts="01", host="fixture", reset_at=600, used_percent=0, tokens_in=0, tokens_out=2)
+        row = dict(fields, plan="pro", voice="idle", log_open=False, credits_balance=None, extra="unused")
+        ledger.write_text(json.dumps(row) + '\n{"ts":"02"}\n')
+        payload = self.extract()
         self.assertEqual(payload["ledger"], [fields, {"ts": "02", "host": payload["host"]}])
 
     def test_json_report_still_correlates_observations(self):
