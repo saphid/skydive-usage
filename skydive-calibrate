@@ -43,7 +43,7 @@ RATE_CARDS = {
 DEFAULT_CREDITS_PER_PCT = {"promax": 160.0, "pro": 100.0}
 
 REMOTE_EXTRACTOR = r"""
-import json, os, glob, socket
+import json, os, glob, socket, sys
 host = socket.gethostname().split(".")[0]
 roots = [
     os.path.expanduser("~/.codex-t3/sessions"),
@@ -114,7 +114,7 @@ for path in sorted(files):
 
 ledger = []
 lp = os.path.expanduser("~/.local/state/skydive-usage/token-calibration.jsonl")
-if os.path.isfile(lp):
+if "--skip-ledger" not in sys.argv and os.path.isfile(lp):
     try:
         with open(lp, encoding="utf-8", errors="ignore") as f:
             for line in f:
@@ -179,8 +179,9 @@ def default_peer_hosts() -> list[str]:
     return peers
 
 
-def collect_fleet_data(peer_hosts: list[str], local_only: bool) -> dict[str, Any]:
-    local_data = json.loads(subprocess.check_output([sys.executable, "-"], input=REMOTE_EXTRACTOR, text=True))
+def collect_fleet_data(peer_hosts: list[str], local_only: bool, *, include_ledger: bool = True) -> dict[str, Any]:
+    args = [] if include_ledger else ["--skip-ledger"]
+    local_data = json.loads(subprocess.check_output([sys.executable, "-", *args], input=REMOTE_EXTRACTOR, text=True))
     hosts_ok = [local_data["host"]]
     hosts_failed: list[str] = []
     all_events = list(local_data["events"])
@@ -191,7 +192,7 @@ def collect_fleet_data(peer_hosts: list[str], local_only: bool) -> dict[str, Any
         for peer in peer_hosts:
             try:
                 raw = subprocess.check_output(
-                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", peer, "python3 -"],
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", peer, "python3 -", *args],
                     input=REMOTE_EXTRACTOR,
                     stderr=subprocess.DEVNULL,
                     text=True,
@@ -462,7 +463,9 @@ def main() -> int:
         return 0
 
     peers = default_peer_hosts() if args.hosts is None else args.hosts
-    fleet = collect_fleet_data(peers, local_only=args.local_only)
+    # Only reports correlate past observations. Fresh rates come from session events.
+    include_ledger = not (args.estimate or args.watch)
+    fleet = collect_fleet_data(peers, local_only=args.local_only, include_ledger=include_ledger)
     cal = calibrate_fleet(fleet)
     ledger_cal = analyze_skydive_ledger(fleet["ledger"])
     write_calibration_config(cal, cache_pct=args.cache_pct)
