@@ -51,13 +51,17 @@ struct Reading: Encodable {
 }
 
 func inspectApp(_ pid: pid_t) -> Reading {
-    var result = Reading()
-    guard AXIsProcessTrusted() else { result.voice = "no-access"; return result }
+    guard AXIsProcessTrusted() else { return Reading(voice: "no-access") }
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 0.12)
     let windows = attr(app, "AXWindows") as? [AXUIElement] ?? []
+    return inspectWindows(windows, attr: attr)
+}
+
+func inspectWindows<Element>(_ windows: [Element], attr: (Element, String) -> Any?) -> Reading {
+    var result = Reading()
     var budget = 230
-    func visit(_ element: AXUIElement, _ depth: Int, _ log: Bool) -> String? {
+    func visit(_ element: Element, _ depth: Int, _ log: Bool) -> String? {
         guard depth < 14, budget > 0 else { return nil }
         budget -= 1
         let role = attr(element, "AXRole") as? String ?? ""
@@ -74,7 +78,7 @@ func inspectApp(_ pid: pid_t) -> Reading {
                 }
             }
         }
-        if let children = attr(element, "AXChildren") as? [AXUIElement] {
+        if let children = attr(element, "AXChildren") as? [Element] {
             var previous: String?
             for child in children.prefix(60) {
                 let current = visit(child, depth + 1, log)
@@ -107,6 +111,23 @@ if CommandLine.arguments.contains("--test") {
     test.inspect(["Frame output tokens: 4\u{202f}890"], button: false)
     test.inspect(["Frame output tokens: 5.4k"], button: false)
     precondition(test.input == 1234567 && test.output == 4890)
+
+    let log: [String: Any] = ["AXTitle": "Connection Log", "AXChildren": [
+        ["AXRole": "AXStaticText", "AXTitle": "Frame input tokens: 123"],
+        ["AXRole": "AXStaticText", "AXTitle": "Frame output tokens: 321"]
+    ]]
+    let ordinary: [String: Any] = ["AXTitle": "Other", "AXChildren": [
+        ["AXRole": "AXButton", "AXTitle": "Listening"],
+        ["AXRole": "AXButton", "AXTitle": "Frame input tokens: 999",
+         "AXValue": "Frame output tokens: 888", "AXDescription": "Last reported"]
+    ]]
+    for windows in [[ordinary, log], [log, ordinary]] {
+        let reading = inspectWindows(windows) { $0[$1] }
+        precondition(reading.input == 123, "Expected 123 input tokens, got \(String(describing: reading.input))")
+        precondition(reading.output == 321)
+        precondition(!reading.stale)
+        precondition(reading.logOpen && reading.voice == "listening")
+    }
     print("Meter parsing passed")
 } else {
     while let line = readLine(), let pid = Int32(line), pid > 0 {
