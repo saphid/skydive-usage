@@ -62,6 +62,22 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result["median_in_per_pct"], 30)
         self.assertEqual(result["median_out_per_pct"], 5)
 
+    def test_ledger_counts_watch_samples_before_a_widget_crossing(self):
+        calibrate = runpy.run_path(str(ROOT / "skydive-calibrate"))
+        start = "2026-12-15T18:00:00+11:00"
+        end = "2026-12-15T07:03:00Z"
+        rows = [
+            dict(ts="2026-12-15T07:01:00Z", host="widget", used_percent=0, reset_at=600, tokens_in=100, tokens_out=30),
+            dict(ts=end, host="widget", used_percent=1, reset_at=600, tokens_in=130, tokens_out=34),
+            dict(ts=start, host="watch", used_percent=0, reset_at=600, tokens_in=200, tokens_out=40),
+            dict(ts="2026-12-15T18:02:00+11:00", host="watch", used_percent=0, reset_at=600, tokens_in=270, tokens_out=43),
+        ]
+
+        crossing, = calibrate["analyze_skydive_ledger"](rows)["crossings"]
+        self.assertEqual((crossing["delta_in"], crossing["delta_out"]), (100, 7))
+        self.assertEqual(crossing["hosts"], ["watch", "widget"])
+        self.assertEqual((crossing["start"], crossing["end"]), (start, end))
+
     def test_collect_peers_concurrently_and_merge_in_host_order(self):
         calibrate = runpy.run_path(str(ROOT / "skydive-calibrate"))
         fast_started = threading.Event()
