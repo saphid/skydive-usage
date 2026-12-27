@@ -317,7 +317,17 @@ def calibrate_fleet(fleet: dict[str, Any]) -> dict[str, Any]:
 
 
 def analyze_skydive_ledger(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    rows_sorted = sorted(rows, key=lambda r: str(r.get("ts") or ""))
+    def observation_time(row: dict[str, Any]) -> str:
+        ts = str(row.get("ts") or "")
+        try:
+            stamp = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                return ts
+            return stamp.astimezone(dt.timezone.utc).isoformat()
+        except (ValueError, OverflowError):
+            return ts
+
+    rows_sorted = sorted(rows, key=observation_time)
     # Track per-host token deltas across fleet-wide percentage crossings!
     by_host_prev: dict[str, tuple[int, int]] = {}
     crossings = []
