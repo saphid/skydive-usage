@@ -180,6 +180,48 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(report["rows"], 2)
         self.assertEqual(report["median_in_per_pct"], 70)
 
+    def test_watch_reuses_one_meter_until_failure_or_app_exit(self):
+        script = str(ROOT / "skydive-calibrate")
+        pids = [101, 202, 303, 404, None, 505]
+        readings = iter(pids)
+        children = []
+        popen = subprocess.Popen
+        helper = """
+import sys
+for line in sys.stdin:
+    pid = int(line)
+    if pid == 303:
+        print("broken", flush=True)
+    else:
+        print('{"input": %d, "output": 7}' % pid, flush=True)
+"""
+
+        def launch(command, **kwargs):
+            if command[0] == "/usr/bin/pgrep":
+                pid = next(readings)
+                code = f"print({pid})" if pid else "raise SystemExit(1)"
+                return popen([sys.executable, "-I", "-c", code], **kwargs)
+            if command[0] == "/usr/bin/swift":
+                child = popen([sys.executable, "-I", "-c", helper], **kwargs)
+                children.append(child)
+                return child
+            return popen(command, **kwargs)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {"HOME": str(self.home), "PATH": ""}, clear=True))
+            stack.enter_context(patch.object(sys, "argv", [script, "--watch", "--local-only"]))
+            stack.enter_context(patch("subprocess.Popen", side_effect=launch))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            main = runpy.run_path(script)["main"]
+            sleep = Mock(side_effect=[None] * (len(pids) - 1) + [KeyboardInterrupt])
+            main.__globals__.update(time=Mock(wraps=time, sleep=sleep), fetch_account_usage=lambda: None)
+            self.assertEqual(main(), 0)
+
+        lines = self.config.with_name("token-calibration.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["tokens_in"] for line in lines], [101, 202, None, 404, None, 505])
+        self.assertEqual(len(children), 3)
+        self.assertTrue(all(child.returncode is not None for child in children))
+
     def test_saved_rate_uses_requested_cache_percentage_without_refreshing(self):
         saved = json.dumps({"credits_per_pct_promax": 200, "cache_hit_ratio": 0.9})
         self.config.write_text(saved)
@@ -270,11 +312,14 @@ class PeerCalibrationTests(unittest.TestCase):
             stack.enter_context(patch("socket.gethostname", return_value="local"))
             stack.enter_context(patch("subprocess.check_output", self.tools))
             main = runpy.run_path(script)["main"]
+            meter = Mock()
+            meter.read.return_value = {"input": 80, "output": 5}
             # Interrupt only watch's sleep. Subprocess waits may also call time.sleep.
             main.__globals__.update(
                 time=Mock(wraps=time, sleep=Mock(side_effect=KeyboardInterrupt)),
                 fetch_account_usage=lambda: {"used_percent": 2, "reset_at": 600},
-                read_skydive_tokens=lambda: {"input": 80, "output": 5},
+                SkydiveMeter=lambda: meter,
+                read_skydive_tokens=meter.read,  # Replay older CLIs without a persistent meter.
             )
             self.assertEqual(main(), 0)
         return output.getvalue()
