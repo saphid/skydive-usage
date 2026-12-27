@@ -62,6 +62,8 @@ skydive-calibrate --estimate 200000 15000 --saved-rate # Reuse the saved Pro Max
 
 Both commands use `--cache-pct` for the assumed share of cached input tokens (default 90%). Choose peers with `--hosts` or `--local-only` when refreshing.
 
+Calibration queries up to four SSH peers at once after the local scan. It merges replies in the configured order and lists failed peers in the report.
+
 Fresh estimates and `--watch` calculate rates from session logs without loading past ledger observations from any Mac. Watch still appends new observations. Run `skydive-calibrate` or `skydive-calibrate --json` to analyze the full ledger.
 
 ### Session history and retention

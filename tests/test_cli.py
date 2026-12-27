@@ -5,6 +5,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
@@ -59,6 +60,33 @@ class CliTests(unittest.TestCase):
         result = calibrate["analyze_skydive_ledger"](rows)
         self.assertEqual(result["median_in_per_pct"], 30)
         self.assertEqual(result["median_out_per_pct"], 5)
+
+    def test_collect_peers_concurrently_and_merge_in_host_order(self):
+        calibrate = runpy.run_path(str(ROOT / "skydive-calibrate"))
+        fast_started = threading.Event()
+
+        def collect(command, **kwargs):
+            peer = command[command.index("python3 -") - 1] if command[0] == "ssh" else "local"
+            if peer == "slow" and not fast_started.wait(timeout=3):
+                raise TimeoutError
+            if peer == "offline":
+                raise subprocess.TimeoutExpired(command, 15)
+            if peer == "broken":
+                return "invalid JSON"
+            if peer == "partial":
+                return '{"host":"partial","files":1,"events":[]}'
+            if peer == "fast":
+                fast_started.set()
+            return json.dumps(dict(host=peer, files=1, events=[["01", peer]], ledger=[dict(host=peer)]))
+
+        peers = ["slow", "offline", "fast", "broken", "partial"]
+        with patch("subprocess.check_output", side_effect=collect):
+            fleet = calibrate["collect_fleet_data"](peers, local_only=False)
+        expected = ["local", "slow", "fast"]
+        self.assertEqual(fleet["hosts_ok"], expected)
+        self.assertEqual(fleet["hosts_failed"], ["offline", "broken", "partial"])
+        self.assertEqual([event[1] for event in fleet["events"]], expected)
+        self.assertEqual([row["host"] for row in fleet["ledger"]], expected)
 
 
 class CalibrationTests(unittest.TestCase):
