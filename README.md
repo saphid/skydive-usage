@@ -84,10 +84,12 @@ Run `python3 -I tests/test_cli.py PeerCalibrationTests -v` to score a proposed c
 | Refresh an estimate | Recover 100 credits per point from the peer's session without opening either ledger. |
 | Start watch | Refresh the same rate without reading history and append one sample to the local ledger. |
 | Report a crossing | Transfer only correlation fields and attribute 70 input and 3 output tokens to the peer. |
+| Rejoin after a quota reset | Count only changes within the new window. The two Macs contribute 100 input and 7 output tokens in total. |
+| Skip an unmeasurable crossing | Report no crossing or medians when neither Mac has two token readings since the reset. |
 
 The tests create temporary homes, configure one synthetic peer and run the CLI's Python extractor locally in place of SSH. Account and meter readings are synthetic. This scores code behavior, including extractor file opens and returned rows. It doesn't measure model behavior, network transport or live sampling.
 
-To replay a historical baseline in a full clone, copy the current test file into a temporary directory and supply just the older CLI. The revision below passes only the saved-rate task. Use `54670a3` for three passes or `ab02c4f` for all four.
+To replay a historical baseline in a full clone, copy the current test file into a temporary directory and supply just the older CLI. The revision below passes only the saved-rate task. Use `54670a3` for three passes or `0dfe63d` for four. The latter fails both reset tasks.
 
 ```bash
 (

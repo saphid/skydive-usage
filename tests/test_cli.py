@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
@@ -268,10 +269,10 @@ class PeerCalibrationTests(unittest.TestCase):
             stack.enter_context(redirect_stdout(output))
             stack.enter_context(patch("socket.gethostname", return_value="local"))
             stack.enter_context(patch("subprocess.check_output", self.tools))
-            stack.enter_context(patch("time.sleep", side_effect=KeyboardInterrupt))
             main = runpy.run_path(script)["main"]
-            # Stop watch after one synthetic reading, before it can sleep.
+            # Interrupt only watch's sleep. Subprocess waits may also call time.sleep.
             main.__globals__.update(
+                time=Mock(wraps=time, sleep=Mock(side_effect=KeyboardInterrupt)),
                 fetch_account_usage=lambda: {"used_percent": 2, "reset_at": 600},
                 read_skydive_tokens=lambda: {"input": 80, "output": 5},
             )
@@ -305,10 +306,13 @@ class PeerCalibrationTests(unittest.TestCase):
         sample = json.loads(updated[len(original):])
         self.assertEqual((sample["tokens_in"], sample["tokens_out"], sample["used_percent"]), (80, 5, 2))
 
+    def append_observation(self, home, **fields):
+        with (home / self.ledger).open("a") as f:
+            print(json.dumps(fields), file=f)
+
     def test_report_correlates_only_required_peer_fields(self):
         fields = dict(ts="02", reset_at=600, used_percent=2, tokens_in=80, tokens_out=5)
-        with (self.peer / self.ledger).open("a") as f:
-            print(json.dumps(dict(fields, voice="idle", extra="unused")), file=f)
+        self.append_observation(self.peer, **fields, voice="idle", extra="unused")
         report = json.loads(self.calibrate("--json"))["skydive_ledger"]
         self.assertEqual(self.ledger_reads, {"local", "peer"})
         self.assertEqual(self.transfers["peer"][-1], dict(fields, host="peer"))
@@ -316,6 +320,29 @@ class PeerCalibrationTests(unittest.TestCase):
         self.assertEqual(report["crossings"][0]["hosts"], ["peer"])
         self.assertEqual(report["median_in_per_pct"], 70)
         self.assertEqual(report["median_out_per_pct"], 3)
+
+    def test_report_counts_only_changes_after_peer_rejoins_window(self):
+        self.append_observation(self.home, ts="02", reset_at=1200, used_percent=0, tokens_in=100, tokens_out=30)
+        self.append_observation(self.peer, ts="03", reset_at=1200, used_percent=0, tokens_in=200, tokens_out=40)
+        self.append_observation(self.home, ts="04", reset_at=1202, used_percent=0, tokens_in=130, tokens_out=34)
+        self.append_observation(self.peer, ts="05", reset_at=1198, used_percent=1, tokens_in=270, tokens_out=43)
+
+        report = json.loads(self.calibrate("--json"))["skydive_ledger"]
+        self.assertEqual(report["rows"], 6)
+        self.assertEqual(len(report["crossings"]), 1)
+        self.assertEqual(report["crossings"][0]["hosts"], ["local", "peer"])
+        self.assertEqual(report["median_in_per_pct"], 100)
+        self.assertEqual(report["median_out_per_pct"], 7)
+
+    def test_report_skips_crossing_without_post_reset_pair(self):
+        self.append_observation(self.home, ts="02", reset_at=1200, used_percent=0)
+        self.append_observation(self.peer, ts="03", reset_at=1200, used_percent=1, tokens_in=200, tokens_out=40)
+
+        report = json.loads(self.calibrate("--json"))["skydive_ledger"]
+        self.assertEqual(report["rows"], 4)
+        self.assertEqual(report["crossings"], [])
+        self.assertIsNone(report["median_in_per_pct"])
+        self.assertIsNone(report["median_out_per_pct"])
 
 
 if __name__ == "__main__":

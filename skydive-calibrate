@@ -333,6 +333,14 @@ def analyze_skydive_ledger(rows: list[dict[str, Any]]) -> dict[str, Any]:
         tout = r.get("tokens_out")
         pct = r.get("used_percent")
         reset_at = r.get("reset_at")
+        has_window = pct is not None and reset_at is not None
+        if has_window:
+            reset_bucket = int(round(float(reset_at) / 60.0)) * 60
+            if reset_bucket != anchor_reset:
+                by_host_prev.clear()
+                anchor_reset = reset_bucket
+                anchor_pct = None
+
         if isinstance(tin, int) and isinstance(tout, int):
             prev = by_host_prev.get(host)
             if prev is not None and tin >= prev[0] and tout >= prev[1]:
@@ -344,12 +352,10 @@ def analyze_skydive_ledger(rows: list[dict[str, Any]]) -> dict[str, Any]:
                     hosts_contributing.add(host)
             by_host_prev[host] = (tin, tout)
 
-        if pct is None or reset_at is None:
+        if not has_window:
             continue
-        rb = int(round(float(reset_at) / 60.0)) * 60
-        if anchor_pct is None or anchor_reset != rb or pct < anchor_pct:
+        if anchor_pct is None or pct < anchor_pct:
             anchor_pct = pct
-            anchor_reset = rb
             anchor_ts = r.get("ts")
             accum_in = 0
             accum_out = 0
