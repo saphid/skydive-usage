@@ -61,6 +61,19 @@ jobs:
         run: *shell-checks
       - name: Test CLI calculations
         run: *cli-tests
+      - name: Set up the Swift module cache
+        id: sdk
+        run: |
+          echo "CLANG_MODULE_CACHE_PATH=$RUNNER_TEMP/swift-modules" >> "$GITHUB_ENV"
+          echo "image=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - name: Cache compiled SDK modules
+        if: steps.sdk.outputs.image != ''
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.3
+        with:
+          path: ${{ env.CLANG_MODULE_CACHE_PATH }}
+          key: swift-sdk-macos-15-${{ runner.arch }}-${{ steps.sdk.outputs.image }}
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
       - name: Test Connection Log parsing
         run: swift SkydiveMeter.swift --test
       - name: Build the widget
