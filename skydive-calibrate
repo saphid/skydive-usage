@@ -189,8 +189,8 @@ def collect_fleet_data(peer_hosts: list[str], local_only: bool, *, include_ledge
     all_ledger = list(local_data["ledger"])
     files_by_host = {local_data["host"]: local_data["files"]}
 
-    if not local_only:
-        for peer in peer_hosts:
+    if not local_only and peer_hosts:
+        def collect_peer(peer: str) -> dict[str, Any] | None:
             try:
                 raw = subprocess.check_output(
                     ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", peer, "python3 -", *args],
@@ -200,12 +200,34 @@ def collect_fleet_data(peer_hosts: list[str], local_only: bool, *, include_ledge
                     timeout=15,
                 )
                 rem = json.loads(raw)
-                hosts_ok.append(rem["host"])
-                files_by_host[rem["host"]] = rem["files"]
-                all_events.extend(rem["events"])
-                all_ledger.extend(rem["ledger"])
-            except Exception:
+            except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+                return None
+            if not (
+                isinstance(rem, dict)
+                and isinstance(rem.get("host"), str)
+                and isinstance(rem.get("files"), int)
+                and isinstance(rem.get("events"), list)
+                and isinstance(rem.get("ledger"), list)
+            ):
+                return None
+            return rem
+
+        if len(peer_hosts) == 1:
+            results = [collect_peer(peer_hosts[0])]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(collect_peer, peer_hosts))
+
+        for peer, rem in zip(peer_hosts, results):
+            if rem is None:
                 hosts_failed.append(peer)
+                continue
+            hosts_ok.append(rem["host"])
+            files_by_host[rem["host"]] = rem["files"]
+            all_events.extend(rem["events"])
+            all_ledger.extend(rem["ledger"])
 
     return {
         "hosts_ok": hosts_ok,
