@@ -20,6 +20,7 @@ import json
 import math
 import os
 import runpy
+import select
 import socket
 import statistics
 import subprocess
@@ -408,24 +409,53 @@ def write_calibration_config(cal: dict[str, Any], cache_pct: float = 90.0) -> No
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
 
-def read_skydive_tokens() -> dict[str, Any]:
-    meter = HERE / "SkydiveMeter.swift"
-    if not meter.is_file():
-        return {}
-    try:
-        pids = subprocess.check_output(["/usr/bin/pgrep", "-x", "Skydive"], stderr=subprocess.DEVNULL, text=True).splitlines()
-        if not pids:
+class SkydiveMeter:
+    def __init__(self) -> None:
+        self.process: subprocess.Popen | None = None
+
+    def close(self) -> None:
+        if self.process is not None:
+            with self.process as process:
+                process.kill()
+            self.process = None
+
+    def read(self) -> dict[str, Any]:
+        meter = HERE / "SkydiveMeter.swift"
+        if not meter.is_file():
+            self.close()
             return {}
-        out = subprocess.check_output(
-            ["/usr/bin/swift", str(meter)],
-            input=pids[0] + "\n",
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        )
-        return json.loads(out.strip().splitlines()[-1])
-    except Exception:
-        return {}
+        try:
+            pids = subprocess.check_output(
+                ["/usr/bin/pgrep", "-x", "Skydive"], stderr=subprocess.DEVNULL, timeout=5,
+            ).splitlines()
+            if not pids:
+                self.close()
+                return {}
+            if self.process is None or self.process.poll() is not None:
+                self.close()
+                self.process = subprocess.Popen(
+                    ["/usr/bin/swift", str(meter)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, bufsize=0,
+                )
+            process = self.process
+            process.stdin.write(pids[0] + b"\n")
+            deadline = time.monotonic() + 5
+            line = b""
+            while b"\n" not in line:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    raise TimeoutError
+                chunk = process.stdout.read(4096)
+                if not chunk or len(line) + len(chunk) > 4096:
+                    raise ValueError
+                line += chunk
+            reading = json.loads(line)
+            if not isinstance(reading, dict):
+                raise ValueError
+            return reading
+        except (OSError, subprocess.SubprocessError, ValueError):
+            self.close()
+            return {}
 
 
 def fetch_account_usage() -> dict[str, Any] | None:
@@ -508,6 +538,7 @@ def main() -> int:
         anchor_tok = None
         anchor_pct = None
         print(f"Logging to {LEDGER_PATH} (host={host}, calibrated {promax_cr:.1f} cr = 1%% Pro Max)")
+        reader = SkydiveMeter()
         try:
             while True:
                 now_m = time.monotonic()
@@ -518,7 +549,7 @@ def main() -> int:
                     if fresh:
                         acct = fresh
                     last_api = now_m
-                meter = read_skydive_tokens()
+                meter = reader.read()
                 tin = meter.get("input")
                 tout = meter.get("output")
                 voice = meter.get("voice") or "unknown"
@@ -555,6 +586,8 @@ def main() -> int:
                 time.sleep(sleep_for)
         except KeyboardInterrupt:
             pass
+        finally:
+            reader.close()
         return 0
 
     if args.estimate:
