@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
+  portable:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -37,27 +37,31 @@ jobs:
             esac
           done <<< "$paths"
           echo 'portable=true' >> "$GITHUB_OUTPUT"
+      - name: Check shell syntax
+        if: steps.diff.outputs.portable == 'true'
+        run: &shell-checks |
+          bash -n build-app.sh
+          bash -n install.sh
+          bash -n uninstall.sh
+      - name: Test CLI calculations
+        if: steps.diff.outputs.portable == 'true'
+        run: &cli-tests python3 tests/test_cli.py -v
 
-  check:
-    needs: changes
-    # Pushes skip classification and always run the full suite.
-    if: ${{ !cancelled() }}
-    runs-on: ${{ needs.changes.outputs.portable == 'true' && 'ubuntu-24.04' || 'macos-15' }}
+  macos:
+    needs: portable
+    # Pushes skip the portable job and always run the full suite.
+    if: ${{ !cancelled() && needs.portable.outputs.portable != 'true' }}
+    runs-on: macos-15
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
       - name: Check shell syntax
-        run: |
-          bash -n build-app.sh
-          bash -n install.sh
-          bash -n uninstall.sh
+        run: *shell-checks
       - name: Test CLI calculations
-        run: python3 tests/test_cli.py -v
+        run: *cli-tests
       - name: Test Connection Log parsing
-        if: runner.os == 'macOS'
         run: swift SkydiveMeter.swift --test
       - name: Build the widget
-        if: runner.os == 'macOS'
         run: ./build-app.sh
