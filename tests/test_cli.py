@@ -15,18 +15,18 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def write_session(home):
+def write_session(home, windows=((0, 600), (1, 600), (2, 600))):
     sessions = home / ".codex/sessions"
     sessions.mkdir(parents=True)
     with (sessions / "session.jsonl").open("w") as f:
         print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6.3-astra"))), file=f)
-        for pct in range(3):
+        for i, (pct, reset) in enumerate(windows):
             payload = dict(
                 type="token_count",
-                info=dict(total_token_usage=dict(input_tokens=500000 * pct)),
-                rate_limits=dict(plan_type="promax", primary=dict(used_percent=pct, resets_at=600)),
+                info=dict(total_token_usage=dict(input_tokens=500000 * i)),
+                rate_limits=dict(plan_type="promax", primary=dict(used_percent=pct, resets_at=reset)),
             )
-            print(json.dumps(dict(timestamp=f"2026-12-10T00:00:0{pct}Z", type="event_msg", payload=payload)), file=f)
+            print(json.dumps(dict(timestamp=f"2026-12-10T00:00:{i:02}Z", type="event_msg", payload=payload)), file=f)
 
 
 class CliTests(unittest.TestCase):
@@ -128,7 +128,11 @@ class CalibrationTests(unittest.TestCase):
         before = {}
         cutoff = "2026-12-08T00:00:00Z"
         samples = {"old": "2025-12-07T00:00:00Z", "just_before": "2026-12-07T23:59:59Z", "at": cutoff}
-        payload = dict(type="token_count", info=dict(total_token_usage=dict(input_tokens=1)))
+        payload = dict(
+            type="token_count",
+            info=dict(total_token_usage=dict(input_tokens=1)),
+            rate_limits=dict(primary=dict(used_percent=0, resets_at=600)),
+        )
         for root in (".codex", ".codex-t3"):
             for folder in ("sessions", "archived_sessions"):
                 directory = self.home / root / folder
@@ -145,6 +149,15 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual([event[0] for event in result["events"]], [cutoff] * 4)
         for path, original in before.items():
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), original, path)
+
+    def test_incomplete_windows_advance_token_totals_without_being_sent(self):
+        windows = [(0, 600), (None, 600), (1, 600), (2, None), (2, 600)]
+        write_session(self.home, windows)
+        self.assertEqual(len(self.extract()["events"]), 3)
+        result = self.calibrate("--local-only", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rates = json.loads(result.stdout)["calibration"]["plan_rates"]
+        self.assertEqual(rates["promax"]["median_cr_per_pct"], 100)
 
     def test_extractor_sends_only_fields_needed_for_ledger_correlation(self):
         ledger = self.config.with_name("token-calibration.jsonl")
