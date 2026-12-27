@@ -65,7 +65,7 @@ events = []
 for path in sorted(files):
     model = "unknown"
     tier = "default"
-    prev = None
+    last_total = None
     try:
         with open(path, encoding="utf-8", errors="ignore") as f:
             for line in f:
@@ -85,30 +85,30 @@ for path in sorted(files):
                         tier = st
                 elif t == "event_msg" and pl.get("type") == "token_count":
                     info = pl.get("info")
-                    rls = pl.get("rate_limits") or {}
-                    prim = rls.get("primary") or {}
                     if not info:
                         continue
                     tot = info.get("total_token_usage") or {}
-                    if prev is None:
-                        d_in = tot.get("input_tokens", 0)
-                        d_ca = tot.get("cached_input_tokens", 0)
-                        d_out = tot.get("output_tokens", 0)
-                    else:
-                        if tot == prev:
-                            continue
-                        d_in = max(0, tot.get("input_tokens", 0) - prev.get("input_tokens", 0))
-                        d_ca = max(0, tot.get("cached_input_tokens", 0) - prev.get("cached_input_tokens", 0))
-                        d_out = max(0, tot.get("output_tokens", 0) - prev.get("output_tokens", 0))
-                    prev = tot
-                    d_unc = max(0, d_in - d_ca)
+                    if tot == last_total:
+                        continue
+                    prev, last_total = last_total, tot
                     ts = ev.get("timestamp", "")
-                    if ts >= "2026-12-08":
-                        events.append([
-                            ts, host, model, tier, d_unc, d_ca, d_out,
-                            prim.get("used_percent"), prim.get("resets_at"),
-                            prim.get("window_minutes"), rls.get("plan_type")
-                        ])
+                    if ts < "2026-12-08":
+                        continue
+                    rls = pl.get("rate_limits") or {}
+                    prim = rls.get("primary") or {}
+                    pct, reset_at = prim.get("used_percent"), prim.get("resets_at")
+                    if pct is None or reset_at is None:
+                        continue
+                    d_in = tot.get("input_tokens", 0)
+                    d_ca = tot.get("cached_input_tokens", 0)
+                    d_out = tot.get("output_tokens", 0)
+                    if prev is not None:
+                        d_in = max(0, d_in - prev.get("input_tokens", 0))
+                        d_ca = max(0, d_ca - prev.get("cached_input_tokens", 0))
+                        d_out = max(0, d_out - prev.get("output_tokens", 0))
+                    d_unc = max(0, d_in - d_ca)
+                    events.append([ts, host, model, tier, d_unc, d_ca, d_out,
+                                   pct, reset_at, rls.get("plan_type")])
     except OSError:
         pass
 
@@ -243,11 +243,8 @@ def calibrate_fleet(fleet: dict[str, Any]) -> dict[str, Any]:
     # Bucket reset_at to nearest minute to merge +/-2s server jitter on the same window
     by_window: dict[tuple[str, int], list[Any]] = {}
     for e in events:
-        pct = e[7]
         reset_at = e[8]
-        plan = (e[10] or "unknown").lower()
-        if pct is None or reset_at is None:
-            continue
+        plan = (e[9] or "unknown").lower()
         bucket = int(round(float(reset_at) / 60.0)) * 60
         by_window.setdefault((plan, bucket), []).append(e)
 
@@ -263,7 +260,7 @@ def calibrate_fleet(fleet: dict[str, Any]) -> dict[str, Any]:
         tot_c = 0.0
         tot_dp = 0.0
         for e in evs:
-            ts, host, model, tier, unc, ca, out, pct, _, win_min, _ = e
+            ts, host, model, tier, unc, ca, out, pct, _, _ = e
             mult = 2.0 if tier in ("fast", "priority") else 1.0
             c = credits_for_tokens(unc, ca, out, model, mult)
             if last_p is None:
