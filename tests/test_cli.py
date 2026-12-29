@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -89,19 +90,23 @@ class CliTests(unittest.TestCase):
             if peer == "offline":
                 raise subprocess.TimeoutExpired(command, 15)
             if peer == "broken":
-                return "invalid JSON"
+                return zlib.compress(b"invalid JSON")
             if peer == "partial":
-                return '{"host":"partial","files":1,"events":[]}'
+                return zlib.compress(b'{"host":"partial","files":1,"events":[]}')
             if peer == "fast":
                 fast_started.set()
-            return json.dumps(dict(host=peer, files=1, events=[["01", peer]], ledger=[dict(host=peer)]))
+            data = json.dumps(dict(host=peer, files=1, events=[["01", peer]], ledger=[dict(host=peer)]))
+            if peer == "local":
+                return data
+            reply = zlib.compress(data.encode())
+            return reply[:-2] if peer == "truncated" else reply
 
-        peers = ["slow", "offline", "fast", "broken", "partial"]
+        peers = ["slow", "offline", "fast", "broken", "partial", "truncated"]
         with patch("subprocess.check_output", side_effect=collect):
             fleet = calibrate["collect_fleet_data"](peers, local_only=False)
         expected = ["local", "slow", "fast"]
         self.assertEqual(fleet["hosts_ok"], expected)
-        self.assertEqual(fleet["hosts_failed"], ["offline", "broken", "partial"])
+        self.assertEqual(fleet["hosts_failed"], ["offline", "broken", "partial", "truncated"])
         self.assertEqual([event[1] for event in fleet["events"]], expected)
         self.assertEqual([row["host"] for row in fleet["ledger"]], expected)
 
@@ -311,11 +316,17 @@ class PeerCalibrationTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-I", "-c", WATCH_EXTRACTOR, home.name, *args], cwd=home,
             env={"HOME": str(home), "PATH": ""}, timeout=5, check=True,
-            input=input, text=True, capture_output=True,
+            input=input, text=kwargs.get("text", False), capture_output=True,
         )
-        if "opened ledger" in result.stderr.splitlines():
+        if home == self.peer:
+            data = zlib.decompress(result.stdout)
+            stderr = result.stderr.decode()
+        else:
+            data = result.stdout
+            stderr = result.stderr
+        if "opened ledger" in stderr.splitlines():
             self.ledger_reads.add(home.name)
-        self.transfers.setdefault(home.name, []).extend(json.loads(result.stdout)["ledger"])
+        self.transfers.setdefault(home.name, []).extend(json.loads(data)["ledger"])
         return result.stdout
 
     def calibrate(self, *args):
