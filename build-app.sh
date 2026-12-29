@@ -27,6 +27,7 @@ swiftc \
   -framework AppKit \
   -framework ApplicationServices \
   "$DIR/SkydiveUsageApp.swift" \
+  "$DIR/SessionHistory.swift" "$DIR/SessionMonitor.swift" \
   -o "$MACOS/SkydiveUsage"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'

@@ -241,7 +241,7 @@ enum SkydiveUsageClient {
                     throw UsageFetchError(message: "Invalid response from ChatGPT usage endpoint.")
                 }
                 if http.statusCode == 401 || http.statusCode == 403 {
-                    lastError = UsageFetchError(message: "Session expired (HTTP \(http.statusCode)). Re-open Skydive or Codex to refresh.")
+                    lastError = UsageFetchError(message: "Account sign-in expired (HTTP \(http.statusCode)). Re-open Codex to refresh.")
                     continue
                 }
                 guard (200...299).contains(http.statusCode) else {
@@ -463,12 +463,20 @@ enum CalibrationLedger {
 
 @MainActor
 final class UsageStore: ObservableObject {
+    let sessions = SessionMonitor()
+    private var sessionChanges: AnyCancellable?
     @Published var usage: UsageResponse?
     @Published var isLoading = false
     @Published var errorMessage: String?
     @Published var lastUpdated: Date?
     @Published var authSource: String?
     @Published var isExpanded = false
+    var animateCollapse: (() -> Void)?
+
+    func toggleDetails() {
+        if isExpanded { animateCollapse?() }
+        isExpanded.toggle()
+    }
     @Published var isHovering = false
     @Published var dockHeight: CGFloat = 61
     @Published var ultraCompact = false
@@ -491,6 +499,7 @@ final class UsageStore: ObservableObject {
     private var lastLoggedKey: String?
 
     init() {
+        sessionChanges = sessions.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
         Task { await refresh() }
         pollLiveReading()
         // Poll account usage every 60 seconds
@@ -783,9 +792,26 @@ final class HUDWindowController {
         self.store = store
         self.panel = FloatingHUDPanel(contentRect: NSRect(x: 8, y: 5, width: 134, height: 61))
         self.hostingView = NSHostingView(rootView: AnyView(EmptyView()))
-        self.hostingView.translatesAutoresizingMaskIntoConstraints = false
-        self.panel.contentView = hostingView
+        // Keep SwiftUI intrinsic-size changes from resizing the window at its top edge.
+        let viewport = NSView(frame: panel.contentView!.bounds)
+        viewport.wantsLayer = true
+        viewport.layer?.masksToBounds = true
+        self.panel.contentView = viewport
+        hostingView.autoresizingMask = [.maxXMargin, .maxYMargin]
+        viewport.addSubview(hostingView)
         self.panel.applyFullScreenBehavior(hideInFullScreen: store.hideInFullScreen)
+
+        // Clip the expanded view downward before swapping in compact content.
+        store.animateCollapse = { [weak self] in
+            guard let self else { return }
+            let h = ceil(self.store.dockHeight)
+            let size = NSSize(width: self.store.ultraCompact ? h : 134, height: h)
+            if self.hasCustomPosition {
+                self.restoreCustomPosition(animated: true, targetSize: size)
+            } else {
+                self.pinToBottomLeft(animated: true, targetSize: size)
+            }
+        }
 
         self.panel.onDragEnded = { [weak self] newOrigin in
             Task { @MainActor in
@@ -808,6 +834,11 @@ final class HUDWindowController {
             .sink { [weak self] _, _, _, _ in
                 self?.resizeKeepingBottomLeftAnchor(animated: true)
             }
+            .store(in: &cancellables)
+
+        store.sessions.$status
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.resizeKeepingBottomLeftAnchor(animated: false) }
             .store(in: &cancellables)
 
         store.$hideInFullScreen
@@ -932,20 +963,20 @@ final class HUDWindowController {
         updateFullScreenVisibility()
     }
 
-    private func restoreCustomPosition() {
+    private func restoreCustomPosition(animated: Bool = false, targetSize: NSSize? = nil) {
         let x = CGFloat(UserDefaults.standard.double(forKey: customPosXKey))
         let y = CGFloat(UserDefaults.standard.double(forKey: customPosYKey))
-        let size = fittingSize()
+        let size = targetSize ?? fittingSize()
         var origin = NSPoint(x: x, y: y)
 
         // Ensure the restored origin lands on an existing connected screen
-        let pointCenter = NSPoint(x: x + size.width / 2, y: y + size.height / 2)
+        let pointCenter = NSPoint(x: x + 1, y: y + 1)
         let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(pointCenter) }) ?? resolvedScreen(nil)
         if let full = targetScreen?.frame {
             origin.x = max(full.minX, min(origin.x, full.maxX - size.width))
             origin.y = max(full.minY, min(origin.y, full.maxY - size.height))
         }
-        panel.setFrame(NSRect(origin: origin, size: size), display: true, animate: false)
+        panel.setFrame(NSRect(origin: origin, size: size), display: true, animate: animated)
     }
 
     private func handleScreenChange() {
@@ -1112,10 +1143,10 @@ final class HUDWindowController {
         pinToBottomLeft(screen: nil, animated: animated)
     }
 
-    func pinToBottomLeft(screen: NSScreen? = nil, animated: Bool) {
+    func pinToBottomLeft(screen: NSScreen? = nil, animated: Bool, targetSize: NSSize? = nil) {
         guard let targetScreen = resolvedScreen(screen) else { return }
         let fullFrame = targetScreen.frame
-        let size = fittingSize()
+        let size = targetSize ?? fittingSize()
         let frame = NSRect(
             x: fullFrame.minX + cornerInsetX,
             y: fullFrame.minY + cornerInsetY,
@@ -1128,6 +1159,7 @@ final class HUDWindowController {
     private func fittingSize() -> NSSize {
         hostingView.layoutSubtreeIfNeeded()
         let fit = hostingView.fittingSize
+        hostingView.frame = NSRect(origin: .zero, size: fit)
         if store.isExpanded {
             return NSSize(width: max(288, ceil(fit.width)), height: max(180, ceil(fit.height)))
         }
@@ -1137,18 +1169,12 @@ final class HUDWindowController {
     }
 
     private func resizeKeepingBottomLeftAnchor(animated: Bool) {
-        let size = fittingSize()
-        var origin = panel.frame.origin
-        if let fullFrame = (panel.screen ?? resolvedScreen(nil))?.frame {
-            let minX = hasCustomPosition ? fullFrame.minX : fullFrame.minX + cornerInsetX
-            let minY = hasCustomPosition ? fullFrame.minY : fullFrame.minY + cornerInsetY
-            let maxX = hasCustomPosition ? fullFrame.maxX - size.width : fullFrame.maxX - size.width - cornerInsetX
-            let maxY = hasCustomPosition ? fullFrame.maxY - size.height : fullFrame.maxY - size.height - cornerInsetY
-            origin.x = max(minX, min(origin.x, maxX))
-            origin.y = max(minY, min(origin.y, maxY))
+        // AppKit may already have resized from the top edge. Only a drag changes our anchor.
+        if hasCustomPosition {
+            restoreCustomPosition(animated: animated)
+        } else {
+            pinToBottomLeft(animated: animated)
         }
-        let target = NSRect(origin: origin, size: size)
-        panel.setFrame(target, display: true, animate: animated)
     }
 }
 
@@ -1179,6 +1205,8 @@ struct HUDContainerView: View {
     let onSelectDisplay: (String) -> Void
     let onHideWidget: () -> Void
 
+    private var active: Bool { store.sessions.status == "Open" }
+
     private var cornerRadius: CGFloat {
         store.isExpanded ? 16 : min(22, store.dockHeight * 0.31)
     }
@@ -1191,11 +1219,12 @@ struct HUDContainerView: View {
                 CompactHUDView(store: store, isHovering: store.isHovering)
             }
         }
+        .background(active ? Color.orange.opacity(0.32) : Color.clear)
         .background(GlassBackground(material: .hudWindow, blendingMode: .behindWindow))
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+                .strokeBorder(active ? Color.orange : Color.white.opacity(0.20), lineWidth: active ? 2.5 : 1)
         )
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.15)) {
@@ -1207,9 +1236,7 @@ struct HUDContainerView: View {
                 Task { await store.refresh() }
             }
             Button(store.isExpanded ? "Compact View" : "Expand Details") {
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                    store.isExpanded.toggle()
-                }
+                store.toggleDetails()
             }
             Button("Snap to Bottom-Left") {
                 onSnapBottomLeft()
@@ -1256,7 +1283,7 @@ struct CompactHUDView: View {
     var body: some View {
         let pct = store.primaryLeftPercent ?? 0
         let pctInt = store.primaryLeftInt
-        let tint = store.tint(for: pct)
+        let tint = store.sessions.status == "Open" ? Color.orange : store.tint(for: pct)
         let ringSize = max(32, min(42, store.dockHeight - 21))
 
         HStack(spacing: 8) {
@@ -1284,7 +1311,8 @@ struct CompactHUDView: View {
             if !store.ultraCompact {
                 VStack(alignment: .leading, spacing: 3.5) {
                     HStack(spacing: 4) {
-                        Text("Skydive")
+                        Text(store.sessions.status == "Open" ? "● Open" : "Sky · " + store.sessions.status)
+                            .lineLimit(1).minimumScaleFactor(0.72)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.primary)
 
@@ -1345,9 +1373,7 @@ struct CompactHUDView: View {
         .frame(width: store.ultraCompact ? store.dockHeight : 134, height: store.dockHeight)
         .contentShape(Rectangle())
         .onTapGesture {
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                store.isExpanded = true
-            }
+            store.isExpanded = true
             Task { await store.refresh() }
         }
     }
@@ -1363,7 +1389,7 @@ struct ExpandedHUDView: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
-                        Text("Skydive Usage")
+                        Text("Shared usage")
                             .font(.system(size: 14, weight: .bold))
                         Text(store.planLabel)
                             .font(.system(size: 10, weight: .semibold))
@@ -1382,9 +1408,7 @@ struct ExpandedHUDView: View {
                 Spacer()
 
                 Button {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        store.isExpanded = false
-                    }
+                    store.toggleDetails()
                 } label: {
                     Image(systemName: "chevron.down.circle.fill")
                         .font(.system(size: 16))
@@ -1394,6 +1418,7 @@ struct ExpandedHUDView: View {
                 .help("Collapse to compact HUD")
             }
 
+            SessionHistoryView(monitor: store.sessions)
             if let err = store.errorMessage {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1571,7 +1596,7 @@ struct ExpandedHUDView: View {
             .controlSize(.small)
         }
         .padding(14)
-        .frame(width: 288)
+        .frame(width: 340)
     }
 
     private static func fmtTokens(_ n: UInt64) -> String {
@@ -1633,9 +1658,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         updateStatusButton()
         labelCancellable = store.$usage
-            .combineLatest(store.$isLoading)
+            .combineLatest(store.$isLoading, store.sessions.$status)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _, _ in
+            .sink { [weak self] _, _, _ in
                 self?.updateStatusButton()
             }
         fullScreenMenuCancellable = store.$hideInFullScreen
@@ -1647,9 +1672,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusButton() {
         guard let button = statusItem?.button else { return }
-        button.image = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "Skydive Usage")
+        let active = store.sessions.status == "Open"
+        button.contentTintColor = active ? .systemOrange : nil
+        button.image = NSImage(systemSymbolName: active ? "record.circle.fill" : "gauge.with.dots.needle.67percent", accessibilityDescription: "Skydive Usage")
         button.imagePosition = .imageLeading
-        button.title = " \(store.menuBarLabel)"
+        button.title = " \(store.menuBarLabel) · \(store.sessions.status)"
     }
 
     @objc private func toggleHUD() {
@@ -1688,6 +1715,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct SkydiveUsageMain {
     static func main() {
+        if CommandLine.arguments.contains("--request-accessibility") {
+            let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = AppDelegate()
