@@ -512,7 +512,11 @@ final class UsageStore: ObservableObject {
             let reading = SkydiveAXReader.readLive()
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.liveReading = reading
+                // Token estimates can change when calibration.json is edited between polls.
+                let hasTokenPair = reading.inputTokens != nil && reading.outputTokens != nil
+                if hasTokenPair || reading != self.liveReading {
+                    self.liveReading = reading
+                }
                 self.syncTokenAnchorAndLedger()
             }
         }
