@@ -26,6 +26,7 @@ import statistics
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -132,7 +133,12 @@ if "--skip-ledger" not in sys.argv and os.path.isfile(lp):
     except OSError:
         pass
 
-print(json.dumps({"host": host, "files": len(files), "events": events, "ledger": ledger}, separators=(",", ":")))
+report = json.dumps({"host": host, "files": len(files), "events": events, "ledger": ledger}, separators=(",", ":"))
+if "--compress" in sys.argv:
+    import zlib
+    sys.stdout.buffer.write(zlib.compress(report.encode("utf-8")))
+else:
+    print(report)
 """
 
 
@@ -194,14 +200,13 @@ def collect_fleet_data(peer_hosts: list[str], local_only: bool, *, include_ledge
         def collect_peer(peer: str) -> dict[str, Any] | None:
             try:
                 raw = subprocess.check_output(
-                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", peer, "python3 -", *args],
-                    input=REMOTE_EXTRACTOR,
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", peer, "python3 -", "--compress", *args],
+                    input=REMOTE_EXTRACTOR.encode("utf-8"),
                     stderr=subprocess.DEVNULL,
-                    text=True,
                     timeout=15,
                 )
-                rem = json.loads(raw)
-            except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+                rem = json.loads(zlib.decompress(raw))
+            except (OSError, subprocess.SubprocessError, ValueError, RecursionError, zlib.error):
                 return None
             if not (
                 isinstance(rem, dict)

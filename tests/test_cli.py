@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -84,24 +85,36 @@ class CliTests(unittest.TestCase):
 
         def collect(command, **kwargs):
             peer = command[command.index("python3 -") - 1] if command[0] == "ssh" else "local"
+            if command[0] == "ssh":
+                self.assertIn("--compress", command[command.index("python3 -") + 1:])
+                self.assertIsInstance(kwargs["input"], bytes)
+                self.assertFalse(kwargs.get("text", False))
+            else:
+                self.assertNotIn("--compress", command)
             if peer == "slow" and not fast_started.wait(timeout=3):
                 raise TimeoutError
             if peer == "offline":
                 raise subprocess.TimeoutExpired(command, 15)
             if peer == "broken":
-                return "invalid JSON"
+                return zlib.compress(b"invalid JSON")
             if peer == "partial":
-                return '{"host":"partial","files":1,"events":[]}'
+                return zlib.compress(b'{"host":"partial","files":1,"events":[]}')
             if peer == "fast":
                 fast_started.set()
-            return json.dumps(dict(host=peer, files=1, events=[["01", peer]], ledger=[dict(host=peer)]))
+            data = json.dumps(dict(host=peer, files=1, events=[["01", peer]], ledger=[dict(host=peer)]))
+            if peer == "local":
+                return data
+            if peer == "plain":
+                return data.encode()
+            reply = zlib.compress(data.encode())
+            return reply[:-2] if peer == "truncated" else reply
 
-        peers = ["slow", "offline", "fast", "broken", "partial"]
+        peers = ["slow", "offline", "fast", "broken", "partial", "truncated", "plain"]
         with patch("subprocess.check_output", side_effect=collect):
             fleet = calibrate["collect_fleet_data"](peers, local_only=False)
         expected = ["local", "slow", "fast"]
         self.assertEqual(fleet["hosts_ok"], expected)
-        self.assertEqual(fleet["hosts_failed"], ["offline", "broken", "partial"])
+        self.assertEqual(fleet["hosts_failed"], ["offline", "broken", "partial", "truncated", "plain"])
         self.assertEqual([event[1] for event in fleet["events"]], expected)
         self.assertEqual([row["host"] for row in fleet["ledger"]], expected)
 
@@ -308,14 +321,18 @@ class PeerCalibrationTests(unittest.TestCase):
             self.assertEqual(command[:2], [sys.executable, "-"])
             home = self.home
             args = command[2:]
+        text = kwargs.get("text", False)
         result = subprocess.run(
             [sys.executable, "-I", "-c", WATCH_EXTRACTOR, home.name, *args], cwd=home,
             env={"HOME": str(home), "PATH": ""}, timeout=5, check=True,
-            input=input, text=True, capture_output=True,
+            input=input, text=text, capture_output=True,
         )
-        if "opened ledger" in result.stderr.splitlines():
+        # Historical CLIs send plain JSON even for peers.
+        data = zlib.decompress(result.stdout) if "--compress" in args else result.stdout
+        stderr = result.stderr if text else result.stderr.decode()
+        if "opened ledger" in stderr.splitlines():
             self.ledger_reads.add(home.name)
-        self.transfers.setdefault(home.name, []).extend(json.loads(result.stdout)["ledger"])
+        self.transfers.setdefault(home.name, []).extend(json.loads(data)["ledger"])
         return result.stdout
 
     def calibrate(self, *args):
