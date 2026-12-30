@@ -132,3 +132,13 @@ curl -fsSL https://raw.githubusercontent.com/saphid/skydive-usage/main/uninstall
 ## License
 
 MIT
+
+## Session history
+
+The menu bar shows this Mac’s session state alongside the shared account percentage. Expand the widget for a scrollable list of observed start and end times. The meter never launches Skydive, starts voice, opens the Connection Log or sends session commands. Its quota refresh is independent of the session observer.
+
+Once per second, the observer checks for a running Skydive app. If present, it reads the enabled state of Session → Stop Skydive using macOS Accessibility. A paused microphone can still mean an open session. When the menu is unreadable, the state is Unknown. Allow Skydive Usage in System Settings → Privacy & Security → Accessibility to enable that reading. The meter never requests that permission automatically.
+
+Times are observations, not server billing records. Short sessions between samples can be missed. A monitoring gap, restart or lost session signal may leave an unknown end. History stays in `~/.local/state/skydive-usage/sessions.json`. On first use, a local `legacy-transitions.log` in that folder can supply older Sydney-time voice state transitions. Connection attempts without observed Listening or Working are marked separately.
+
+Run the offline tests with `swiftc SessionHistory.swift tests/SessionHistoryTests.swift -o /tmp/session-tests && /tmp/session-tests`.
